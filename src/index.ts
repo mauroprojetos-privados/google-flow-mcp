@@ -92,6 +92,10 @@ server.registerTool(
           "Track each job's exact generated assets so gallery reordering cannot substitute an older file",
           "Download media plus reproducibility manifests, hashes, and optional FFprobe metadata",
           "Keep multiple Google Flow accounts in isolated local sessions",
+          "Create and manage persistent characters in Flow Character Studio (flow_create_character, flow_list_characters)",
+          "Create structured scenes with prompts and references (flow_create_scene)",
+          "Configure and execute batch variation grids via Grid Architect (flow_grid_architect)",
+          "Explore the Flow Tools Gallery and scan UI layout for diagnostics (flow_list_tools, flow_discover_ui)",
         ],
         exampleRequests: [
           "Create one 16:9 Omni Flash video of a glass jellyfish floating through a rainy neon city and save it in my project.",
@@ -404,6 +408,139 @@ server.registerTool(
   async ({ jobId }) => {
     try {
       return ok(await flow.downloadJob(jobId));
+    } catch (error) {
+      return failed(error);
+    }
+  },
+);
+
+server.registerTool(
+  "flow_create_character",
+  {
+    title: "Create a Character in Google Flow Character Studio",
+    description: "Creates a persistent character in Google Flow Character Studio with text description, optional reference images, and model selection.",
+    inputSchema: {
+      accountId: connectedAccountId,
+      name: z.string().max(80).optional().describe("Character name or identifier."),
+      description: z.string().min(3).max(5000).describe("Detailed visual and character description."),
+      referenceImages: referenceFiles.describe("Local absolute paths to reference photos of the character."),
+      model: z.string().max(60).optional().describe("Optional model preference if exposed in character studio."),
+      confirmCreditSpend,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  },
+  async ({ accountId: acct, name, description, referenceImages: refImages, model }) => {
+    try {
+      assertExistingFiles(refImages);
+      return ok(await flow.createCharacter({ accountId: acct, name, description, referenceImages: refImages, model }));
+    } catch (error) {
+      return failed(error);
+    }
+  },
+);
+
+server.registerTool(
+  "flow_list_characters",
+  {
+    title: "List Saved Characters in Google Flow",
+    description: "Navigates to the Google Flow Character Studio and lists all existing characters saved in the connected account.",
+    inputSchema: {
+      accountId: connectedAccountId,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  async ({ accountId: acct }) => {
+    try {
+      return ok(await flow.listCharacters(acct));
+    } catch (error) {
+      return failed(error);
+    }
+  },
+);
+
+server.registerTool(
+  "flow_create_scene",
+  {
+    title: "Create a Scene in Google Flow",
+    description: "Creates a structured scene in Google Flow with description, prompt, and optional reference files.",
+    inputSchema: {
+      accountId: connectedAccountId,
+      description: z.string().min(3).max(5000).describe("Scene description, camera staging, and action prompt."),
+      referenceFiles: referenceFiles.describe("Optional reference images or video clips for the scene."),
+      confirmCreditSpend,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  },
+  async ({ accountId: acct, description, referenceFiles: refFiles }) => {
+    try {
+      assertExistingFiles(refFiles);
+      return ok(await flow.createScene({ accountId: acct, description, referenceFiles: refFiles }));
+    } catch (error) {
+      return failed(error);
+    }
+  },
+);
+
+server.registerTool(
+  "flow_grid_architect",
+  {
+    title: "Run Google Flow Grid Architect",
+    description: "Configures and runs Google Flow's Grid Architect tool for matrix/batch variation generation with engine, aspect ratio, visual logic, and theme prompt.",
+    inputSchema: {
+      accountId: connectedAccountId,
+      themePrompt: z.string().min(3).max(5000).describe("Theme prompt for the batch/grid generation."),
+      engine: z.string().max(60).optional().describe("Generation engine (e.g. Imagen, Veo)."),
+      ratio: z.string().max(20).optional().describe("Aspect ratio (e.g. 16:9, 9:16, 1:1)."),
+      visualLogic: z.string().max(80).optional().describe("Visual logic or composition style."),
+      shotCount: z.number().int().min(1).max(8).optional().describe("Number of shots/tiles in the grid."),
+      referenceFiles: referenceFiles.describe("Optional reference images for the grid."),
+      confirmCreditSpend,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  },
+  async ({ accountId: acct, themePrompt, engine, ratio, visualLogic, shotCount, referenceFiles: refFiles }) => {
+    try {
+      assertExistingFiles(refFiles);
+      return ok(await flow.runGridArchitect({ accountId: acct, themePrompt, engine, ratio, visualLogic, shotCount, referenceFiles: refFiles }));
+    } catch (error) {
+      return failed(error);
+    }
+  },
+);
+
+server.registerTool(
+  "flow_list_tools",
+  {
+    title: "List Google Flow Tools Gallery",
+    description: "Lists all available experimental tools and workflows in Google Flow's Tools Gallery.",
+    inputSchema: {
+      accountId: connectedAccountId,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  async ({ accountId: acct }) => {
+    try {
+      return ok(await flow.listTools(acct));
+    } catch (error) {
+      return failed(error);
+    }
+  },
+);
+
+server.registerTool(
+  "flow_discover_ui",
+  {
+    title: "Discover and Diagnose Google Flow UI Elements",
+    description: "Scans interactive UI elements (buttons, inputs, tabs, links) in a Google Flow section. Diagnostic tool for self-healing and layout inspection.",
+    inputSchema: {
+      accountId: connectedAccountId,
+      section: z.enum(["main", "characters", "scenes", "tools", "gridArchitect"]).default("main").describe("Target Flow section to scan."),
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  async ({ accountId: acct, section }) => {
+    try {
+      return ok(await flow.discoverUi(acct, section));
     } catch (error) {
       return failed(error);
     }

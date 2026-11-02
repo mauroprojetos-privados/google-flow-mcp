@@ -265,6 +265,17 @@ The expected agent workflow is:
 8. `flow_upscale_video` when requested
 9. `flow_download_job` for a ready asset that has not yet been downloaded
 
+### Advanced Tools: Character Studio, Scenes & Grid Architect
+
+In addition to direct image and video generation, the MCP provides structured access to Flow's creative suite:
+
+- `flow_create_character`: Creates a persistent character in Flow Character Studio with visual description, reference images, and optional model selection.
+- `flow_list_characters`: Lists all characters saved in the connected Flow account.
+- `flow_create_scene`: Creates a structured scene with prompt, description, and reference media.
+- `flow_grid_architect`: Configures and runs Grid Architect for matrix and batch variation generation (engine, ratio, visual logic, shot count).
+- `flow_list_tools`: Inspects the Flow Tools Gallery and lists experimental workflows.
+- `flow_discover_ui`: Non-destructive scanner that extracts interactive buttons, inputs, tabs, and links across Flow sections for diagnostics.
+
 `flow_list_accounts` returns `connectionStatus`, `connectedAccountIds`, `defaultAccountId`, and an explicit next action. After a successful connection, that account automatically becomes the verified default. Generation and inspection calls may omit `accountId` to use it; provide an ID only when the user deliberately selects another connected account.
 
 ### Exact job-to-asset downloads

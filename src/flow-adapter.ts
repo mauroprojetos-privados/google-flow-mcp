@@ -14,7 +14,7 @@ import {
   selectNewMedia,
   type MediaSnapshot,
 } from "./media-selection.js";
-import { canonicalFlowProjectUrl } from "./navigation.js";
+import { canonicalFlowProjectUrl, FLOW_SECTIONS, flowSectionUrl, type FlowSection } from "./navigation.js";
 import { safeFileStem } from "./paths.js";
 import { FlowStore } from "./store.js";
 import {
@@ -25,10 +25,22 @@ import {
 } from "./upscale.js";
 import {
   FLOW_URL,
+  type CharacterItem,
+  type CharacterListResult,
+  type CharacterResult,
+  type CreateCharacterRequest,
+  type CreateSceneRequest,
   type FlowJob,
   type GenerationRequest,
+  type GridArchitectRequest,
+  type GridArchitectResult,
   type MediaType,
+  type SceneResult,
+  type ToolItem,
+  type ToolListResult,
   type UiCapabilities,
+  type UiDiscoveryResult,
+  type UiElementInventory,
   type UpscaleFactor,
 } from "./types.js";
 
@@ -1354,5 +1366,344 @@ export class FlowAdapter {
 
   private escapeRegex(value: string): string {
     return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  async createCharacter(request: CreateCharacterRequest): Promise<CharacterResult> {
+    const account = await this.store.requireConnectedAccount(request.accountId);
+    return this.browsers.runExclusive(account.id, async () => {
+      const page = await this.readyPage(account.id, true);
+      await page.goto(FLOW_SECTIONS.characters, { waitUntil: "domcontentloaded" });
+      await page.waitForTimeout(2_000);
+
+      const newCharBtn = await firstVisible([
+        page.getByRole("button", { name: /new character|créer|nouveau|create character|novo personagem/i }),
+        page.locator('button:has-text("New Character"), button:has-text("Créer"), button:has-text("Nouveau"), button:has-text("Novo")'),
+      ]);
+
+      if (!newCharBtn) {
+        const elements = await this.detectInteractiveElements(page);
+        const screenshot = await this.captureDiagnostic(page, "character-ui");
+        return {
+          status: "ui_discovered",
+          description: request.description,
+          referenceImagesCount: request.referenceImages?.length ?? 0,
+          message: "Characters section opened. 'New Character' button not auto-detected; inspect elements or screenshot.",
+          elements,
+          screenshot,
+        };
+      }
+
+      await newCharBtn.click();
+      await page.waitForTimeout(1_500);
+
+      const descInput = await firstVisible([
+        page.locator('textarea, [contenteditable="true"], input[placeholder*="cribe" i], input[placeholder*="description" i], input[placeholder*="descri" i]'),
+      ]);
+      if (descInput) {
+        await descInput.click();
+        await descInput.fill("");
+        await page.waitForTimeout(200);
+        await descInput.pressSequentially(request.description, { delay: 15 });
+      }
+
+      if (request.referenceImages && request.referenceImages.length > 0) {
+        const fileInput = await firstVisible([page.locator('input[type="file"]')]);
+        if (fileInput) {
+          await fileInput.setInputFiles(request.referenceImages);
+          await page.waitForTimeout(2_000);
+        }
+      }
+
+      if (request.model) {
+        const modelBtn = await firstVisible([
+          page.locator(`button:has-text("${request.model}")`),
+          page.getByRole("button", { name: new RegExp(request.model, "i") }),
+        ]);
+        if (modelBtn) await modelBtn.click().catch(() => undefined);
+      }
+
+      const saveBtn = await firstVisible([
+        page.getByRole("button", { name: /save|create|créer|valider|confirmer|salvar/i }),
+        page.locator('button:has-text("Save"), button:has-text("Créer"), button:has-text("Create"), button:has-text("Salvar")'),
+      ]);
+      if (saveBtn) await saveBtn.click().catch(() => undefined);
+
+      const screenshot = await this.captureDiagnostic(page, `character-${safeFileStem(request.name || "created")}`);
+      return {
+        status: "created",
+        characterName: request.name,
+        description: request.description,
+        referenceImagesCount: request.referenceImages?.length ?? 0,
+        screenshot,
+      };
+    });
+  }
+
+  async listCharacters(accountId?: string): Promise<CharacterListResult> {
+    const account = await this.store.requireConnectedAccount(accountId);
+    return this.browsers.runExclusive(account.id, async () => {
+      const page = await this.readyPage(account.id, true);
+      await page.goto(FLOW_SECTIONS.characters, { waitUntil: "domcontentloaded" });
+      await page.waitForTimeout(2_500);
+
+      const characters = await page.$$eval(
+        '[class*="card"], [class*="character"], [role="listitem"], [role="article"]',
+        (els) => {
+          return els
+            .map((el) => {
+              const heading = el.querySelector("h1, h2, h3, h4, h5, [class*='title'], [class*='name']")?.textContent?.trim() || "";
+              const desc = el.querySelector("p, [class*='desc']")?.textContent?.trim() || "";
+              const text = el.textContent?.trim().slice(0, 50) || "";
+              return { name: heading || text, description: desc };
+            })
+            .filter((c) => c.name.length > 0 && !/^(new|créer|nouveau|novo|create|\+)/i.test(c.name));
+        },
+      ).catch(() => []);
+
+      const screenshot = await this.captureDiagnostic(page, "list-characters");
+      return {
+        url: page.url(),
+        characters,
+        screenshot,
+      };
+    });
+  }
+
+  async createScene(request: CreateSceneRequest): Promise<SceneResult> {
+    const account = await this.store.requireConnectedAccount(request.accountId);
+    return this.browsers.runExclusive(account.id, async () => {
+      const page = await this.readyPage(account.id, true);
+      await this.openProject(page).catch(() => undefined);
+      await page.goto(FLOW_SECTIONS.scenes, { waitUntil: "domcontentloaded" });
+      await page.waitForTimeout(2_000);
+
+      const newSceneBtn = await firstVisible([
+        page.getByRole("button", { name: /new scene|créer|nouvelle scène|create scene|nova cena/i }),
+        page.locator('button:has-text("New Scene"), button:has-text("Créer"), button:has-text("Nouvelle scène"), button:has-text("Nova cena")'),
+      ]);
+
+      if (!newSceneBtn) {
+        const elements = await this.detectInteractiveElements(page);
+        const screenshot = await this.captureDiagnostic(page, "scenes-ui");
+        return {
+          status: "ui_discovered",
+          description: request.description,
+          referenceFilesCount: request.referenceFiles?.length ?? 0,
+          message: "Scenes section opened. 'New Scene' button not auto-detected; inspect elements or screenshot.",
+          elements,
+          screenshot,
+        };
+      }
+
+      await newSceneBtn.click();
+      await page.waitForTimeout(1_500);
+
+      const descInput = await firstVisible([
+        page.locator('textarea, [contenteditable="true"], input[placeholder*="scene" i], input[placeholder*="descri" i]'),
+      ]);
+      if (descInput) {
+        await descInput.click();
+        await descInput.fill("");
+        await page.waitForTimeout(200);
+        await descInput.pressSequentially(request.description, { delay: 15 });
+      }
+
+      if (request.referenceFiles && request.referenceFiles.length > 0) {
+        const fileInput = await firstVisible([page.locator('input[type="file"]')]);
+        if (fileInput) {
+          await fileInput.setInputFiles(request.referenceFiles);
+          await page.waitForTimeout(2_000);
+        }
+      }
+
+      const saveBtn = await firstVisible([
+        page.getByRole("button", { name: /save|create|créer|valider|confirmer|salvar/i }),
+        page.locator('button:has-text("Save"), button:has-text("Créer"), button:has-text("Salvar")'),
+      ]);
+      if (saveBtn) await saveBtn.click().catch(() => undefined);
+
+      const screenshot = await this.captureDiagnostic(page, "scene-created");
+      return {
+        status: "created",
+        description: request.description,
+        referenceFilesCount: request.referenceFiles?.length ?? 0,
+        screenshot,
+      };
+    });
+  }
+
+  async runGridArchitect(request: GridArchitectRequest): Promise<GridArchitectResult> {
+    const account = await this.store.requireConnectedAccount(request.accountId);
+    return this.browsers.runExclusive(account.id, async () => {
+      const page = await this.readyPage(account.id, true);
+      await page.goto(FLOW_SECTIONS.gridArchitect, { waitUntil: "domcontentloaded" });
+      await page.waitForTimeout(2_500);
+
+      if (request.engine) {
+        const engineBtn = await firstVisible([
+          page.locator(`button:has-text("${request.engine}")`),
+          page.getByRole("button", { name: new RegExp(request.engine, "i") }),
+        ]);
+        if (engineBtn) await engineBtn.click().catch(() => undefined);
+      }
+
+      if (request.ratio) {
+        const ratioBtn = await firstVisible([
+          page.locator(`button:has-text("${request.ratio}")`),
+          page.getByRole("button", { name: new RegExp(request.ratio, "i") }),
+        ]);
+        if (ratioBtn) await ratioBtn.click().catch(() => undefined);
+      }
+
+      if (request.visualLogic) {
+        const vlBtn = await firstVisible([
+          page.locator(`button:has-text("${request.visualLogic}")`),
+          page.getByRole("button", { name: new RegExp(request.visualLogic, "i") }),
+        ]);
+        if (vlBtn) await vlBtn.click().catch(() => undefined);
+      }
+
+      const promptInput = await firstVisible([
+        page.locator('textarea, [contenteditable="true"]'),
+      ]);
+      if (promptInput) {
+        await promptInput.click();
+        await promptInput.fill("");
+        await promptInput.pressSequentially(request.themePrompt, { delay: 15 });
+      }
+
+      if (request.referenceFiles && request.referenceFiles.length > 0) {
+        const fileInput = await firstVisible([page.locator('input[type="file"]')]);
+        if (fileInput) {
+          await fileInput.setInputFiles(request.referenceFiles);
+          await page.waitForTimeout(2_000);
+        }
+      }
+
+      const genBtn = await firstVisible([
+        page.getByRole("button", { name: /generate|générer|run|créer|architect/i }),
+        page.locator('button:has-text("Generate"), button:has-text("Générer")'),
+      ]);
+      if (genBtn) await genBtn.click().catch(() => undefined);
+
+      const screenshot = await this.captureDiagnostic(page, "grid-architect");
+      return {
+        status: genBtn ? "submitted" : "ui_discovered",
+        themePrompt: request.themePrompt,
+        engine: request.engine,
+        ratio: request.ratio,
+        visualLogic: request.visualLogic,
+        shotCount: request.shotCount,
+        screenshot,
+      };
+    });
+  }
+
+  async listTools(accountId?: string): Promise<ToolListResult> {
+    const account = await this.store.requireConnectedAccount(accountId);
+    return this.browsers.runExclusive(account.id, async () => {
+      const page = await this.readyPage(account.id, true);
+      await page.goto(FLOW_SECTIONS.tools, { waitUntil: "domcontentloaded" });
+      await page.waitForTimeout(2_500);
+
+      const tools = await page.$$eval(
+        'a[href*="/tools/"], [class*="tool-card"], [class*="card"]',
+        (els) => {
+          return els
+            .map((el) => {
+              const name = el.querySelector("h2, h3, h4, [class*='title'], [class*='name']")?.textContent?.trim() || el.textContent?.trim().slice(0, 50) || "";
+              const desc = el.querySelector("p, [class*='desc']")?.textContent?.trim() || "";
+              const href = el.getAttribute("href") || "";
+              return { name, description: desc, href };
+            })
+            .filter((t) => t.name.length > 2);
+        },
+      ).catch(() => []);
+
+      const screenshot = await this.captureDiagnostic(page, "tools-gallery");
+      return {
+        url: page.url(),
+        tools,
+        screenshot,
+      };
+    });
+  }
+
+  async discoverUi(accountId?: string, section: FlowSection = "main"): Promise<UiDiscoveryResult> {
+    const account = await this.store.requireConnectedAccount(accountId);
+    return this.browsers.runExclusive(account.id, async () => {
+      const page = await this.readyPage(account.id, true);
+      const targetUrl = flowSectionUrl(section) || FLOW_URL;
+      if (page.url() !== targetUrl) {
+        await page.goto(targetUrl, { waitUntil: "domcontentloaded" });
+      }
+      await page.waitForTimeout(2_000);
+
+      const elements = await this.detectInteractiveElements(page);
+      const title = await page.title().catch(() => "");
+      const body = await page.locator("body").innerText().catch(() => "");
+      const screenshot = await this.captureDiagnostic(page, `discover-${section}`);
+
+      return {
+        url: page.url(),
+        section,
+        title,
+        elements,
+        pageTextExcerpt: body.slice(0, 1_500),
+        screenshot,
+      };
+    });
+  }
+
+  private async detectInteractiveElements(page: Page): Promise<UiElementInventory> {
+    return page.evaluate(() => {
+      const isVisible = (el: Element): boolean => {
+        const htmlEl = el as HTMLElement;
+        return !!(htmlEl.offsetWidth || htmlEl.offsetHeight || el.getClientRects().length);
+      };
+
+      const buttons = Array.from(document.querySelectorAll('button, [role="button"], a.button'))
+        .filter(isVisible)
+        .slice(0, 50)
+        .map((el) => ({
+          text: (el.textContent || "").trim().slice(0, 60),
+          ariaLabel: el.getAttribute("aria-label") || undefined,
+          role: el.getAttribute("role") || undefined,
+        }))
+        .filter((b) => b.text.length > 0 || !!b.ariaLabel);
+
+      const inputs = Array.from(document.querySelectorAll('input:not([type="hidden"]), textarea, [contenteditable="true"]'))
+        .filter(isVisible)
+        .slice(0, 30)
+        .map((el) => {
+          const inputEl = el as HTMLInputElement;
+          return {
+            type: inputEl.type || el.tagName.toLowerCase(),
+            placeholder: inputEl.placeholder || undefined,
+            ariaLabel: el.getAttribute("aria-label") || undefined,
+            name: inputEl.name || undefined,
+          };
+        });
+
+      const tabs = Array.from(document.querySelectorAll('[role="tab"], [role="tablist"] > *'))
+        .filter(isVisible)
+        .slice(0, 20)
+        .map((el) => ({
+          text: (el.textContent || "").trim().slice(0, 40),
+          selected: el.getAttribute("aria-selected") === "true",
+        }))
+        .filter((t) => t.text.length > 0);
+
+      const links = Array.from(document.querySelectorAll('a[href]'))
+        .filter(isVisible)
+        .slice(0, 30)
+        .map((el) => ({
+          text: (el.textContent || "").trim().slice(0, 50),
+          href: (el as HTMLAnchorElement).href || undefined,
+        }))
+        .filter((l) => l.text.length > 0);
+
+      return { buttons, inputs, tabs, links };
+    });
   }
 }

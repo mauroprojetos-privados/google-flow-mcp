@@ -153,3 +153,121 @@ export interface UpscaleOption {
   available: boolean;
   kind: "preview" | "original" | "upscale" | "unknown";
 }
+
+export interface CreateCharacterRequest {
+  accountId?: string | undefined;
+  name?: string | undefined;
+  description: string;
+  referenceImages?: string[] | undefined;
+  model?: string | undefined;
+}
+
+export interface CharacterResult {
+  status: "created" | "ui_discovered" | "error";
+  characterName?: string | undefined;
+  description: string;
+  referenceImagesCount: number;
+  message?: string | undefined;
+  elements?: UiElementInventory | undefined;
+  screenshot?: string | undefined;
+}
+
+export interface CharacterItem {
+  name: string;
+  description?: string | undefined;
+}
+
+export interface CharacterListResult {
+  url: string;
+  characters: CharacterItem[];
+  screenshot?: string | undefined;
+}
+
+export interface CreateSceneRequest {
+  accountId?: string | undefined;
+  description: string;
+  referenceFiles?: string[] | undefined;
+}
+
+export interface SceneResult {
+  status: "created" | "ui_discovered" | "error";
+  description: string;
+  referenceFilesCount: number;
+  message?: string | undefined;
+  elements?: UiElementInventory | undefined;
+  screenshot?: string | undefined;
+}
+
+export interface GridArchitectRequest {
+  accountId?: string | undefined;
+  themePrompt: string;
+  engine?: string | undefined;
+  ratio?: string | undefined;
+  visualLogic?: string | undefined;
+  shotCount?: number | undefined;
+  referenceFiles?: string[] | undefined;
+}
+
+export interface GridArchitectResult {
+  status: "submitted" | "ui_discovered" | "error";
+  themePrompt: string;
+  engine?: string | undefined;
+  ratio?: string | undefined;
+  visualLogic?: string | undefined;
+  shotCount?: number | undefined;
+  message?: string | undefined;
+  elements?: UiElementInventory | undefined;
+  screenshot?: string | undefined;
+}
+
+export interface ToolItem {
+  name: string;
+  description?: string | undefined;
+  href?: string | undefined;
+}
+
+export interface ToolListResult {
+  url: string;
+  tools: ToolItem[];
+  screenshot?: string | undefined;
+}
+
+export interface UiButton {
+  text: string;
+  ariaLabel?: string | undefined;
+  role?: string | undefined;
+}
+
+export interface UiInput {
+  type: string;
+  placeholder?: string | undefined;
+  ariaLabel?: string | undefined;
+  name?: string | undefined;
+}
+
+export interface UiTab {
+  text: string;
+  selected?: boolean | undefined;
+}
+
+export interface UiLink {
+  text: string;
+  href?: string | undefined;
+}
+
+export interface UiElementInventory {
+  buttons: UiButton[];
+  inputs: UiInput[];
+  tabs: UiTab[];
+  links: UiLink[];
+}
+
+export interface UiDiscoveryResult {
+  url: string;
+  section: string;
+  title: string;
+  elements: UiElementInventory;
+  pageTextExcerpt: string;
+  screenshot?: string | undefined;
+}
+
