@@ -265,6 +265,10 @@ The expected agent workflow is:
 8. `flow_upscale_video` when requested
 9. `flow_download_job` for a ready asset that has not yet been downloaded
 
+### Agent skill for video generation
+
+[`.claude/skills/flow-video-generation`](.claude/skills/flow-video-generation/SKILL.md) teaches an agent to turn requests such as "a vertical 8-second clip in the best model, high resolution, saved in my Remotion project" into exact tool calls: which model and options to pick from `flow_inspect_account`, absolute output paths and real file names, polling instead of resubmitting, finding earlier jobs through `.flow.json` manifests, and assembling scenes. [`tools.md`](.claude/skills/flow-video-generation/tools.md) lists every tool's arguments. Claude Code loads it automatically inside this repository; copy the folder to `~/.claude/skills/` to use it elsewhere.
+
 ### Characters, Scenes, Grid Architect and Tools
 
 Flow keeps these inside each project, so the MCP opens the project first:

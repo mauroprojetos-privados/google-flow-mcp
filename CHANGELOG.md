@@ -23,6 +23,8 @@ All notable changes to Google Flow MCP are documented here.
 - `flow_create_scene` now assembles generated videos (`videoJobIds`) into a new scene timeline and can rename it; Flow no longer has a scene form
 - `flow_grid_architect` drives the Grid Architect tool (Templates, reusing an existing remix), waits for the run to finish and can save the grid image (`outputDirectory`); shot counts are 4 or 9
 - `flow_list_tools` lists My Tools, Community and Templates with author and source
+- `flowProject` also accepts a Flow project URL, so a new clip can join an earlier job's project
+- Agent skill `.claude/skills/flow-video-generation` and `ROADMAP.md` with the live validation status
 
 ### Fixed
 

@@ -459,7 +459,7 @@ export class FlowAdapter {
 
   private async finalizeReadyJob(page: Page, job: FlowJob, timeoutSeconds: number): Promise<FlowJob> {
     if (job.mediaType === "video" && job.upscale !== "none" && !job.chosenUpscale) {
-      await this.store.updateJob(job, "upscaling");
+      // upscaleLatest moves the job to "upscaling" only after an offered option was chosen.
       const upscaled = await this.upscaleLatest(page, job, job.upscale, timeoutSeconds);
       if (!upscaled || job.status === "completed") return job;
     }
@@ -575,6 +575,12 @@ export class FlowAdapter {
   }
 
   private async openProject(page: Page, projectName?: string): Promise<void> {
+    // A project URL (e.g. a job manifest's flowProjectUrl) targets that exact project.
+    if (projectName && flowProjectId(projectName)) {
+      const target = canonicalFlowProjectUrl(projectName);
+      if (canonicalFlowProjectUrl(page.url()) !== target) await page.goto(target, { waitUntil: "domcontentloaded" });
+      projectName = undefined;
+    }
     const projectWorkspaceUrl = canonicalFlowProjectUrl(page.url());
     if (projectWorkspaceUrl !== page.url()) {
       await page.goto(projectWorkspaceUrl, { waitUntil: "domcontentloaded" });
