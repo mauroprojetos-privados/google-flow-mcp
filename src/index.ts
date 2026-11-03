@@ -6,8 +6,9 @@ import { z } from "zod";
 import { FLOW_ACCOUNT_GUIDANCE, FLOW_AGENT_INSTRUCTIONS, FLOW_TOOL_GUARD } from "./agent-contract.js";
 import { BrowserManager } from "./browser-manager.js";
 import { CookieBridge } from "./cookie-bridge.js";
-import { errorText, FlowError } from "./errors.js";
+import { errorText } from "./errors.js";
 import { FlowAdapter } from "./flow-adapter.js";
+import { FLOW_SECTIONS, type FlowSection } from "./navigation.js";
 import { assertExistingFiles, requireAbsoluteDirectory } from "./paths.js";
 import { FlowStore } from "./store.js";
 import type { FlowJob, GenerationRequest, UiCapabilities } from "./types.js";
@@ -22,7 +23,7 @@ const extensionDirectory = fileURLToPath(new URL("../extension/", import.meta.ur
 
 const server = new McpServer({
   name: "flow-mcp",
-  version: "0.2.3",
+  version: "0.3.0",
   description: "Automates Google Flow through user-owned, persistent Chromium sessions and saves generated media locally.",
 }, {
   instructions: FLOW_AGENT_INSTRUCTIONS,
@@ -82,24 +83,24 @@ server.registerTool(
         product: "Google Flow MCP",
         summary: "Create Google Flow videos and images from natural-language requests, discover the exact options on the connected account, use real Flow upscaling, and download validated media into the user's project.",
         capabilities: [
-          "Generate one or more videos with live Flow video models such as Omni Flash or available Veo variants",
-          "Generate or edit images with available Nano Banana variants",
+          "Generate one or more videos with live Flow video models such as Omni 1.1 Flash or the available Veo 3.1 variants",
+          "Generate or edit images with the available Nano Banana variants (Pro, 2.1, 2 Lite)",
           "Use prompts in any language",
-          "Select live aspect ratios, output counts, and durations when Flow exposes them",
+          "Select live aspect ratios, output counts, and video durations exactly as Flow offers them; unsupported values fail before any credits are spent",
           "Attach local image/video references, ingredients, or frames",
           "Use Flow's available video upscale options such as 1080p or highest_available",
-          "Persist Flow's Never-ask generation setting inside each isolated managed Chromium profile",
+          "Report the credit cost Flow shows before each submission (creditEstimate on the job)",
           "Track each job's exact generated assets so gallery reordering cannot substitute an older file",
           "Download media plus reproducibility manifests, hashes, and optional FFprobe metadata",
           "Keep multiple Google Flow accounts in isolated local sessions",
-          "Create and manage persistent characters in Flow Character Studio (flow_create_character, flow_list_characters)",
-          "Create structured scenes with prompts and references (flow_create_scene)",
-          "Configure and execute batch variation grids via Grid Architect (flow_grid_architect)",
-          "Explore the Flow Tools Gallery and scan UI layout for diagnostics (flow_list_tools, flow_discover_ui)",
+          "Generate reusable characters in the project's Characters (flow_create_character, flow_list_characters)",
+          "Assemble generated videos into a Flow scene timeline (flow_create_scene)",
+          "Generate consistent shot grids with the Grid Architect tool and save the grid image (flow_grid_architect)",
+          "List My Tools, Community and Template tools and scan Flow sections for diagnostics (flow_list_tools, flow_discover_ui)",
         ],
         exampleRequests: [
-          "Create one 16:9 Omni Flash video of a glass jellyfish floating through a rainy neon city and save it in my project.",
-          "Generate a vertical 9:16 image with Nano Banana 2 using this reference image.",
+          "Create one 16:9 Omni 1.1 Flash video of a glass jellyfish floating through a rainy neon city and save it in my project.",
+          "Generate a vertical 9:16 image with Nano Banana 2.1 using this reference image.",
           "Inspect my Flow account and tell me which models, ratios, durations, output counts, and upscales are available.",
           "Upscale the last generated video to the highest option my Flow account currently offers.",
           "Download the finished clip into my Remotion public/generated/flow folder.",
@@ -418,21 +419,20 @@ server.registerTool(
   "flow_create_character",
   {
     title: "Create a Character in Google Flow Character Studio",
-    description: "Creates a persistent character in Google Flow Character Studio with text description, optional reference images, and model selection.",
+    description: "Generates a reusable character in the open Flow project (sidebar → Characters → New character) from a description, optional uploaded reference images and model family, names it, waits for the portrait and saves it with Done. Spends credits. Returns status=created with characterId, submitted when the portrait was still rendering, or ui_discovered when nothing was submitted; a requested model that is not offered fails before anything is submitted.",
     inputSchema: {
       accountId: connectedAccountId,
-      name: z.string().max(80).optional().describe("Character name or identifier."),
+      name: z.string().max(80).optional().describe("Character name applied in the character editor."),
       description: z.string().min(3).max(5000).describe("Detailed visual and character description."),
       referenceImages: referenceFiles.describe("Local absolute paths to reference photos of the character."),
-      model: z.string().max(60).optional().describe("Optional model preference if exposed in character studio."),
+      model: z.string().max(60).optional().describe("Optional model family offered on the New character page, e.g. nano-banana-2-1 or nano-banana-pro."),
       confirmCreditSpend,
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   },
   async ({ accountId: acct, name, description, referenceImages: refImages, model }) => {
     try {
-      assertExistingFiles(refImages);
-      return ok(await flow.createCharacter({ accountId: acct, name, description, referenceImages: refImages, model }));
+      return ok(await flow.createCharacter({ accountId: acct, name, description, referenceImages: assertExistingFiles(refImages), model }));
     } catch (error) {
       return failed(error);
     }
@@ -443,7 +443,7 @@ server.registerTool(
   "flow_list_characters",
   {
     title: "List Saved Characters in Google Flow",
-    description: "Navigates to the Google Flow Character Studio and lists all existing characters saved in the connected account.",
+    description: "Lists the characters saved in the current Flow project (sidebar → Characters).",
     inputSchema: {
       accountId: connectedAccountId,
     },
@@ -461,20 +461,18 @@ server.registerTool(
 server.registerTool(
   "flow_create_scene",
   {
-    title: "Create a Scene in Google Flow",
-    description: "Creates a structured scene in Google Flow with description, prompt, and optional reference files.",
+    title: "Assemble a Google Flow Scene from generated videos",
+    description: "Creates a new Flow scene (the project's Scenes timeline) from videos this MCP generated: the first job's clip starts a New scene and the remaining clips are added to it in order, then the scene is optionally renamed. Takes video job IDs from flow_generate_video; it never guesses gallery items. Creating a scene does not generate media or spend credits.",
     inputSchema: {
       accountId: connectedAccountId,
-      description: z.string().min(3).max(5000).describe("Scene description, camera staging, and action prompt."),
-      referenceFiles: referenceFiles.describe("Optional reference images or video clips for the scene."),
-      confirmCreditSpend,
+      videoJobIds: z.array(z.string().uuid()).min(1).max(20).describe("IDs of ready or completed flow_generate_video jobs, in timeline order. All must belong to the same Flow project."),
+      name: z.string().min(1).max(100).optional().describe("Optional scene name."),
     },
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
-  async ({ accountId: acct, description, referenceFiles: refFiles }) => {
+  async ({ accountId: acct, videoJobIds, name }) => {
     try {
-      assertExistingFiles(refFiles);
-      return ok(await flow.createScene({ accountId: acct, description, referenceFiles: refFiles }));
+      return ok(await flow.createScene({ accountId: acct, videoJobIds, name }));
     } catch (error) {
       return failed(error);
     }
@@ -485,23 +483,28 @@ server.registerTool(
   "flow_grid_architect",
   {
     title: "Run Google Flow Grid Architect",
-    description: "Configures and runs Google Flow's Grid Architect tool for matrix/batch variation generation with engine, aspect ratio, visual logic, and theme prompt.",
+    description: "Runs the Grid Architect applet from Flow Tools (Templates → Grid Architect, reusing an existing remix in My Tools) to generate a consistent grid of shots from one theme prompt. Every requested setting must be offered by the applet, otherwise the call fails with unsupported_option before anything is submitted. The managed browser stays open until the applet finishes (status=completed) or timeoutSeconds passes (status=submitted).",
     inputSchema: {
       accountId: connectedAccountId,
-      themePrompt: z.string().min(3).max(5000).describe("Theme prompt for the batch/grid generation."),
-      engine: z.string().max(60).optional().describe("Generation engine (e.g. Imagen, Veo)."),
-      ratio: z.string().max(20).optional().describe("Aspect ratio (e.g. 16:9, 9:16, 1:1)."),
-      visualLogic: z.string().max(80).optional().describe("Visual logic or composition style."),
-      shotCount: z.number().int().min(1).max(8).optional().describe("Number of shots/tiles in the grid."),
-      referenceFiles: referenceFiles.describe("Optional reference images for the grid."),
+      themePrompt: z.string().min(3).max(5000).describe("Master prompt that drives the whole grid (the applet's Unified Theme mode)."),
+      engine: z.string().max(60).optional().describe("Applet ENGINE exactly as shown, e.g. Nano Banana 2 or Nano Banana Pro. Omit to keep the applet's default."),
+      ratio: z.string().max(20).optional().describe("Applet FORMAT RATIO, e.g. 16:9, 1:1, 9:16, 4:3, 3:4."),
+      visualLogic: z.string().max(80).optional().describe("Applet VISUAL LOGIC, e.g. Style from References, Ultra Realistic, Cinematic Movie, Film Noir, Anime / Manga."),
+      shotCount: z.number().int().min(1).max(9).optional().describe("Grid size: 4 (2x2) or 9 (3x3), as offered by the applet."),
+      referenceFiles: referenceFiles.describe("Optional global reference images for the grid."),
+      timeoutSeconds: z.number().int().min(30).max(900).default(300).describe("How long to keep the browser open waiting for the applet to finish."),
+      outputDirectory: outputDirectory.optional().describe("Optional absolute directory to save the finished grid image (the applet's Download full grid)."),
+      fileName: z.string().max(120).optional().describe("Optional safe file stem for the saved grid."),
       confirmCreditSpend,
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   },
-  async ({ accountId: acct, themePrompt, engine, ratio, visualLogic, shotCount, referenceFiles: refFiles }) => {
+  async ({ accountId: acct, themePrompt, engine, ratio, visualLogic, shotCount, referenceFiles: refFiles, timeoutSeconds: wait, outputDirectory: dir, fileName }) => {
     try {
-      assertExistingFiles(refFiles);
-      return ok(await flow.runGridArchitect({ accountId: acct, themePrompt, engine, ratio, visualLogic, shotCount, referenceFiles: refFiles }));
+      return ok(await flow.runGridArchitect({
+        accountId: acct, themePrompt, engine, ratio, visualLogic, shotCount, referenceFiles: assertExistingFiles(refFiles), timeoutSeconds: wait,
+        outputDirectory: dir ? requireAbsoluteDirectory(dir) : undefined, fileName,
+      }));
     } catch (error) {
       return failed(error);
     }
@@ -512,7 +515,7 @@ server.registerTool(
   "flow_list_tools",
   {
     title: "List Google Flow Tools Gallery",
-    description: "Lists all available experimental tools and workflows in Google Flow's Tools Gallery.",
+    description: "Lists Flow Tools from the My Tools, Community and Templates tabs with author, description and source.",
     inputSchema: {
       accountId: connectedAccountId,
     },
@@ -534,7 +537,7 @@ server.registerTool(
     description: "Scans interactive UI elements (buttons, inputs, tabs, links) in a Google Flow section. Diagnostic tool for self-healing and layout inspection.",
     inputSchema: {
       accountId: connectedAccountId,
-      section: z.enum(["main", "characters", "scenes", "tools", "gridArchitect"]).default("main").describe("Target Flow section to scan."),
+      section: z.enum(Object.keys(FLOW_SECTIONS) as [FlowSection, ...FlowSection[]]).default("main").describe("Target Flow section to scan."),
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
@@ -547,14 +550,25 @@ server.registerTool(
   },
 );
 
+let shuttingDown = false;
 const shutdown = async (): Promise<void> => {
-  await browsers.closeAll();
-  await cookieBridge.close();
+  if (shuttingDown) return;
+  shuttingDown = true;
+  // Never let a hung browser keep the process (and its port and profile) alive.
+  const forceExit = setTimeout(() => process.exit(0), 10_000);
+  forceExit.unref();
+  await browsers.closeAll().catch(() => undefined);
+  await cookieBridge.close().catch(() => undefined);
   process.exit(0);
 };
 process.once("SIGINT", () => void shutdown());
 process.once("SIGTERM", () => void shutdown());
+// The cookie bridge's HTTP server keeps the event loop alive, so without this the process would
+// outlive its MCP client, holding the bridge port, the managed Chromium, and the session file.
+process.stdin.once("end", () => void shutdown());
+process.stdin.once("close", () => void shutdown());
 
 const transport = new StdioServerTransport();
+transport.onclose = () => void shutdown();
 await server.connect(transport);
 console.error(`[flow-mcp] ready; data directory: ${store.dataDir}`);

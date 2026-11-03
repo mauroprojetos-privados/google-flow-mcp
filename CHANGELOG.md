@@ -2,6 +2,38 @@
 
 All notable changes to Google Flow MCP are documented here.
 
+## [0.3.0] - 2026-11-03
+
+### Added
+
+- `flow_create_character`, `flow_list_characters`, `flow_create_scene`, `flow_grid_architect`, `flow_list_tools` and `flow_discover_ui`
+- Cross-process file locks around managed-browser launch and `accounts.json` writes, so several MCP processes sharing one data directory cannot launch two browsers on one profile or overwrite each other's account changes
+
+### Security
+
+- The login bridge only accepts a session while a connection is armed, discards sessions pushed before the request, and drops both sessions when two arrive for one connection
+
+### Changed
+
+- Google Flow moved to `https://flow.google.com/` and was rebuilt with Angular Material. The MCP now recognizes the new domain (and the legacy `labs.google` URL), project URLs (`/project/<id>`), Material icons, and the dashboard's **New project** control, so account connection no longer mistakes the signed-in dashboard for the public landing page
+- Generations use Flow's standard generator instead of Agent mode: media type, model family, aspect ratio, video duration and output count are applied structurally in the settings popover, unsupported values fail with `unsupported_option` before submission, and the popover's credit cost line is recorded as `creditEstimate`
+- `flow_inspect_account` reports per-media models, ratios, output counts, video durations, video resolutions, video modes (Frames/Ingredients) and credit estimates from the live popover
+- Generated assets are tracked as gallery tiles using Flow's `data-media-id` and its stable `/asb/<token>` media identity; videos are downloaded from the playable variant a hovered tile mounts, so a poster JPEG is never saved as a video
+- `flow_create_character` follows Flow's New character page: generates the portrait, applies the name in the character editor and saves it with Done (`status: "created"`, `characterId`); `flow_list_characters` reads the project's Characters view
+- `flow_create_scene` now assembles generated videos (`videoJobIds`) into a new scene timeline and can rename it; Flow no longer has a scene form
+- `flow_grid_architect` drives the Grid Architect tool (Templates, reusing an existing remix), waits for the run to finish and can save the grid image (`outputDirectory`); shot counts are 4 or 9
+- `flow_list_tools` lists My Tools, Community and Templates with author and source
+
+### Fixed
+
+- The server shuts down when its MCP client disconnects (stdin end or transport close) instead of keeping the bridge port, managed Chromium and session file alive; a hung browser cannot block exit for more than 10 seconds
+- Managed Chromium is closed with `Browser.close` and given time to exit instead of being killed, so Google session cookies are flushed and the next launch stays signed in
+- Headless Chromium gets a desktop viewport; at its ~800x500 default Flow switches to a compact layout without download submenus or hover video playback
+- Video resolution labels are compared with the clip's short side, so 9:16 clips correctly offer 1080p as an upscale
+- A refused option (`unsupported_option`) no longer marks a finished job as failed or leaves it stuck in `upscaling`, and a later successful retry clears the previous error
+- Freshly opened project galleries are given time to load before a job's tracked asset is resolved
+- The dashboard is no longer treated as empty while its project grid is still loading, which created an extra project
+
 ## [0.2.3] - 2026-07-19
 
 ### Fixed

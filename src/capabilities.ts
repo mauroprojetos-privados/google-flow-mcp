@@ -4,7 +4,7 @@ export interface CapabilityOption {
   selected: boolean;
 }
 
-const ICON_WORDS = /\b(?:arrow_drop_down|crop_16_9|crop_9_16|crop_landscape|crop_portrait|crop_square)\b/gi;
+const ICON_WORDS = /\b(?:arrow_drop_down|crop_16_9|crop_9_16|crop_landscape|crop_portrait|crop_square|crop_free|chrome_extension|volume_up|videocam|info)\b/gi;
 
 export function cleanCapabilityLabel(value: string): string {
   return value
@@ -32,4 +32,49 @@ export function parseOutputCount(value: string): number | undefined {
 export function parseDurationSeconds(value: string): number | undefined {
   const match = value.match(/\b(4|6|8|10)\s*(?:s|sec|seconds?|seg|segundos?)\b/i);
   return match?.[1] ? Number.parseInt(match[1], 10) : undefined;
+}
+
+export type SettingsGroupKind = "media" | "videoMode" | "ratio" | "outputs" | "duration" | "resolution" | "unknown";
+
+export interface SettingsRadio {
+  label: string;
+  icon: string;
+  checked: boolean;
+}
+
+export interface SettingsGroup {
+  index: number;
+  visible: boolean;
+  radios: SettingsRadio[];
+  kind: SettingsGroupKind;
+}
+
+export interface MediaCapabilities {
+  models: CapabilityOption[];
+  ratios: string[];
+  outputs: number[];
+  durations: number[];
+  resolutions: string[];
+  modes: string[];
+  creditEstimate?: string | undefined;
+}
+
+/** Identifies a settings radio group by the shape of its options, not by translated labels. */
+export function classifySettingsGroup(radios: Array<Pick<SettingsRadio, "label" | "icon">>): SettingsGroupKind {
+  if (!radios.length) return "unknown";
+  const icons = new Set(radios.map((radio) => radio.icon));
+  if (icons.has("image") && icons.has("videocam")) return "media";
+  if (icons.has("crop_free") || icons.has("chrome_extension")) return "videoMode";
+  const all = (pattern: RegExp) => radios.every((radio) => pattern.test(radio.label.trim()));
+  if (all(/^\d+:\d+$/)) return "ratio";
+  if (all(/^x\s*\d+$/i)) return "outputs";
+  if (all(/^\d+\s*s$/i)) return "duration";
+  if (all(/^(?:\d{3,4}p|[248]k)$/i)) return "resolution";
+  return "unknown";
+}
+
+/** The credit cost line Flow shows in the settings popover, e.g. "Generating will use 20 credits". */
+export function creditEstimateFrom(text: string): string | undefined {
+  const line = text.split(/\n+/).map((part) => part.replace(/\s+/g, " ").trim()).find((part) => /\d[\d.,]*\s*(?:credits?|cr[eé]ditos?)\b/i.test(part));
+  return line || undefined;
 }

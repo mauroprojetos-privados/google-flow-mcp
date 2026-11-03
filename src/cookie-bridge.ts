@@ -101,6 +101,8 @@ export class CookieBridge {
     this.armedAt = Date.now();
     this.armedUntil = Date.now() + timeoutSeconds * 1_000;
     this.connectionId = randomUUID();
+    // A session pushed before this connection was requested must never be imported for it.
+    this.queued = undefined;
     return { ...this.status(), connectionId: this.connectionId };
   }
 
@@ -187,6 +189,20 @@ export class CookieBridge {
     }
     if (request.method !== "POST" || request.url !== "/session") {
       this.json(response, 404, { error: "not_found" });
+      return;
+    }
+    if (this.queued) {
+      // Two pushes for one connection request mean something other than the user's own click
+      // also sent cookies. Neither can be trusted, so both are dropped and the user reconnects.
+      this.queued = undefined;
+      this.connectionId = undefined;
+      this.armedUntil = 0;
+      this.armedAt = 0;
+      this.json(response, 409, { error: "Two browser sessions arrived for one connection request; both were discarded. Restart the account connection from your agent." });
+      return;
+    }
+    if (this.armedUntil <= Date.now() && this.waiters.length === 0) {
+      this.json(response, 409, { error: "Flow MCP is not waiting for a browser session. Ask your agent to start the account connection first, then click Connect Flow." });
       return;
     }
     try {

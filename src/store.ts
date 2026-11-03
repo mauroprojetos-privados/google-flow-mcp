@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { FlowError } from "./errors.js";
+import { acquireFileLock, type FileLock } from "./file-lock.js";
 import { validateAccountId } from "./paths.js";
 import type { AccountConnectionStatus, AccountOptions, AccountRecord, AccountsFile, FlowJob, GenerationRequest, JobStatus } from "./types.js";
 
@@ -266,6 +267,11 @@ export class FlowStore {
 
   async updateJob(job: FlowJob, status: JobStatus, patch: Partial<FlowJob> = {}): Promise<FlowJob> {
     Object.assign(job, patch, { status });
+    // A retried download or poll that succeeds must not keep reporting the previous failure.
+    if (status !== "failed" && status !== "needs_attention") {
+      if (!("error" in patch)) delete job.error;
+      if (!("diagnosticScreenshot" in patch)) delete job.diagnosticScreenshot;
+    }
     await this.saveJob(job);
     return job;
   }
@@ -278,9 +284,20 @@ export class FlowStore {
     });
     this.accountsTail = previous.then(() => current);
     await previous;
+    let fileLock: FileLock | undefined;
     try {
+      // The in-process queue alone is not enough: several MCP processes share accounts.json,
+      // and each read-modify-write would otherwise overwrite the others' changes.
+      fileLock = await acquireFileLock(`${this.accountsFile}.lock`, {
+        timeoutMs: 15_000,
+        staleMs: 30_000,
+        heartbeatMs: 5_000,
+        pollMs: 50,
+        onTimeout: () => new FlowError("internal_error", "Timed out waiting for another MCP process to update accounts.json."),
+      });
       return await operation();
     } finally {
+      await fileLock?.release();
       release();
     }
   }

@@ -1,13 +1,15 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, open, readFile, stat, unlink, writeFile, type FileHandle } from "node:fs/promises";
+import { readFile, unlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
 import { FlowError } from "./errors.js";
+import { acquireFileLock, type FileLock } from "./file-lock.js";
 import { validateAccountId } from "./paths.js";
 import { FlowStore } from "./store.js";
+import { isFlowUrl } from "./navigation.js";
 import { FLOW_URL } from "./types.js";
 import type { TransferredCookie } from "./types.js";
 
@@ -94,9 +96,42 @@ async function waitForCdp(endpoint: string, process: ChildProcess, timeoutMs = 2
   throw new Error(`Chromium did not expose CDP at ${endpoint} within ${timeoutMs / 1_000} seconds.`);
 }
 
-async function closeManagedBrowser(browser: Browser, process: ChildProcess): Promise<void> {
+function ownerIsAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+async function terminateOverCdp(browser: Browser): Promise<void> {
+  try {
+    const session = await browser.newBrowserCDPSession();
+    await session.send("Browser.close");
+  } catch {
+    // Already closing.
+  }
   await browser.close().catch(() => undefined);
-  if (process.exitCode === null && !process.killed) process.kill();
+}
+
+/**
+ * Closes a Chromium the MCP launched. Browser.close lets Chromium flush its cookie store to the
+ * profile; killing the process instead (TerminateProcess on Windows) drops recently written
+ * Google session cookies, so the next launch of that profile comes back signed out.
+ */
+async function closeManagedBrowser(browser: Browser, process: ChildProcess, graceMs = 10_000): Promise<void> {
+  const exited = process.exitCode !== null
+    ? Promise.resolve()
+    : new Promise<void>((resolve) => process.once("exit", () => resolve()));
+  await terminateOverCdp(browser);
+  const timedOut = await Promise.race([
+    exited.then(() => false),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(true), graceMs).unref()),
+  ]);
+  if (timedOut && process.exitCode === null && !process.killed) process.kill();
 }
 
 export class BrowserManager {
@@ -121,25 +156,6 @@ export class BrowserManager {
     return path.join(this.sessionDirectory(), `${validateAccountId(accountId)}.operation.lock`);
   }
 
-  private async removeStaleLock(file: string): Promise<void> {
-    try {
-      const pid = Number.parseInt((await readFile(file, "utf8")).trim(), 10);
-      if (Number.isInteger(pid) && pid > 0) {
-        try {
-          process.kill(pid, 0);
-          return;
-        } catch {
-          // The owner process is gone.
-        }
-      } else if (Date.now() - (await stat(file)).mtimeMs < 30_000) {
-        return;
-      }
-      await unlink(file);
-    } catch {
-      // Another process may have released it.
-    }
-  }
-
   private async attachSharedBrowser(accountId: string): Promise<Page | null> {
     let session: SharedBrowserSession;
     try {
@@ -148,39 +164,43 @@ export class BrowserManager {
       return null;
     }
     if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(session.endpoint)) return null;
+    let browser: Browser | undefined;
     try {
       const probe = await fetch(`${session.endpoint}/json/version`, { signal: AbortSignal.timeout(1_000) });
       if (!probe.ok) return null;
-      const browser = await chromium.connectOverCDP(session.endpoint);
+      browser = await chromium.connectOverCDP(session.endpoint);
+      if (!ownerIsAlive(session.ownerPid)) {
+        // The MCP process that launched this Chromium crashed. Nobody will ever close it, and it
+        // keeps whatever headed/headless mode it was started with, so terminate it and relaunch.
+        await terminateOverCdp(browser);
+        browser = undefined;
+        await unlink(this.sessionFile(accountId)).catch(() => undefined);
+        return null;
+      }
       const context = browser.contexts()[0];
-      if (!context) return null;
-      const page = context.pages().find((candidate) => candidate.url().startsWith("https://labs.google/"))
+      if (!context) {
+        await browser.close().catch(() => undefined);
+        return null;
+      }
+      const page = context.pages().find((candidate) => isFlowUrl(candidate.url()))
         ?? context.pages()[0]
         ?? (await context.newPage());
-      this.preparePage(page);
-      this.browsers.set(accountId, { context, page, close: async () => undefined });
+      await this.preparePage(page);
+      const connected = browser;
+      // close() on a CDP-connected browser only disconnects; the owning process keeps Chromium.
+      this.browsers.set(accountId, { context, page, close: async () => { await connected.close().catch(() => undefined); } });
       return page;
     } catch {
+      await browser?.close().catch(() => undefined);
       return null;
     }
   }
 
-  private async acquireLaunchLock(accountId: string): Promise<FileHandle> {
-    await mkdir(this.sessionDirectory(), { recursive: true });
-    const file = this.launchLockFile(accountId);
-    const deadline = Date.now() + 25_000;
-    while (Date.now() < deadline) {
-      try {
-        const handle = await open(file, "wx");
-        await handle.writeFile(`${process.pid}\n`);
-        return handle;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        await this.removeStaleLock(file);
-        await new Promise((resolve) => setTimeout(resolve, 250));
-      }
-    }
-    throw new FlowError("browser_error", `Timed out waiting for another MCP process to finish opening account '${accountId}'.`);
+  private async acquireLaunchLock(accountId: string): Promise<FileLock> {
+    return acquireFileLock(this.launchLockFile(accountId), {
+      timeoutMs: 25_000,
+      onTimeout: () => new FlowError("browser_error", `Timed out waiting for another MCP process to finish opening account '${accountId}'.`),
+    });
   }
 
   async pageFor(accountId: string): Promise<Page> {
@@ -191,20 +211,26 @@ export class BrowserManager {
     if (shared) return shared;
 
     const account = await this.store.requireAccount(accountId);
-    let launchLock: FileHandle | undefined;
+    let launchLock: FileLock | undefined;
     try {
       if (account.browserMode === "attach_cdp") {
         if (!account.cdpUrl) {
           throw new FlowError("validation_error", `Account '${accountId}' uses attach_cdp but has no cdpUrl.`);
         }
         const browser = await chromium.connectOverCDP(account.cdpUrl);
-        const context = browser.contexts()[0];
-        if (!context) throw new FlowError("browser_error", `No browser context was exposed at ${account.cdpUrl}.`);
-        const page = context.pages().find((candidate) => candidate.url().startsWith("https://labs.google/"))
-          ?? (await context.newPage());
-        this.preparePage(page);
-        this.browsers.set(accountId, { context, page, close: async () => undefined });
-        return page;
+        try {
+          const context = browser.contexts()[0];
+          if (!context) throw new FlowError("browser_error", `No browser context was exposed at ${account.cdpUrl}.`);
+          const page = context.pages().find((candidate) => isFlowUrl(candidate.url()))
+            ?? (await context.newPage());
+          await this.preparePage(page);
+          // The user owns this browser: disconnect on close, never terminate it.
+          this.browsers.set(accountId, { context, page, close: async () => { await browser.close().catch(() => undefined); } });
+          return page;
+        } catch (error) {
+          await browser.close().catch(() => undefined);
+          throw error;
+        }
       }
 
       const executablePath = account.browserExecutablePath ?? findBrowserExecutable();
@@ -226,6 +252,9 @@ export class BrowserManager {
         "--profile-directory=Default",
         "--no-first-run",
         "--no-default-browser-check",
+        // Headless Chromium otherwise defaults to ~800x500, where Flow switches to a compact
+        // layout that never mounts a tile's playable <video> on hover.
+        "--window-size=1600,1000",
         ...(process.env.FLOW_MCP_HEADLESS === "1" || account.headlessAfterLogin ? ["--headless=new"] : []),
         `--app=${FLOW_URL}`,
       ];
@@ -241,22 +270,30 @@ export class BrowserManager {
         if (processHandle.exitCode === null && !processHandle.killed) processHandle.kill();
         throw error;
       }
-      const context = browser.contexts()[0];
-      if (!context) {
-        await closeManagedBrowser(browser, processHandle);
-        throw new FlowError("browser_error", "Managed Chromium started without a usable browser context.");
+      const launched = browser;
+      let page: Page;
+      let context: BrowserContext;
+      try {
+        const firstContext = launched.contexts()[0];
+        if (!firstContext) throw new FlowError("browser_error", "Managed Chromium started without a usable browser context.");
+        context = firstContext;
+        page = context.pages().find((candidate) => isFlowUrl(candidate.url()))
+          ?? context.pages()[0]
+          ?? (await context.newPage());
+        await this.preparePage(page);
+        const session: SharedBrowserSession = { endpoint, ownerPid: process.pid, createdAt: new Date().toISOString() };
+        await writeFile(this.sessionFile(accountId), `${JSON.stringify(session, null, 2)}\n`, "utf8");
+      } catch (error) {
+        // Not yet tracked in this.browsers, so nothing else would ever close it, and it would
+        // keep the profile directory locked for the next launch.
+        await closeManagedBrowser(launched, processHandle);
+        throw error;
       }
-      const page = context.pages().find((candidate) => candidate.url().startsWith("https://labs.google/"))
-        ?? context.pages()[0]
-        ?? (await context.newPage());
-      this.preparePage(page);
-      const session: SharedBrowserSession = { endpoint, ownerPid: process.pid, createdAt: new Date().toISOString() };
-      await writeFile(this.sessionFile(accountId), `${JSON.stringify(session, null, 2)}\n`, "utf8");
       this.browsers.set(accountId, {
         context,
         page,
         close: async () => {
-          await closeManagedBrowser(browser, processHandle);
+          await closeManagedBrowser(launched, processHandle);
           await unlink(this.sessionFile(accountId)).catch(() => undefined);
         },
       });
@@ -272,8 +309,7 @@ export class BrowserManager {
         ],
       );
     } finally {
-      await launchLock?.close().catch(() => undefined);
-      if (launchLock) await unlink(this.launchLockFile(accountId)).catch(() => undefined);
+      await launchLock?.release();
     }
   }
 
@@ -311,28 +347,17 @@ export class BrowserManager {
     const tail = previous.then(() => current);
     this.queues.set(accountId, tail);
     await previous;
-    await mkdir(this.sessionDirectory(), { recursive: true });
-    const operationLockFile = this.operationLockFile(accountId);
-    let operationLock: FileHandle | undefined;
+    let operationLock: FileLock | undefined;
     try {
-      const deadline = Date.now() + 90_000;
-      while (!operationLock && Date.now() < deadline) {
-        try {
-          operationLock = await open(operationLockFile, "wx");
-          await operationLock.writeFile(`${process.pid}\n`);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-          await this.removeStaleLock(operationLockFile);
-          await new Promise((resolve) => setTimeout(resolve, 250));
-        }
-      }
-      if (!operationLock) {
-        throw new FlowError("browser_error", `Timed out waiting for another MCP process using account '${accountId}'.`);
-      }
+      // Inside the try: if building the lock path throws, release() must still run, or every
+      // later operation for this account in this process would wait on it forever.
+      operationLock = await acquireFileLock(this.operationLockFile(accountId), {
+        timeoutMs: 90_000,
+        onTimeout: () => new FlowError("browser_error", `Timed out waiting for another MCP process using account '${accountId}'.`),
+      });
       return await operation();
     } finally {
-      await operationLock?.close().catch(() => undefined);
-      if (operationLock) await unlink(operationLockFile).catch(() => undefined);
+      await operationLock?.release();
       release();
       if (this.queues.get(accountId) === tail) this.queues.delete(accountId);
     }
@@ -350,8 +375,12 @@ export class BrowserManager {
     this.browsers.clear();
   }
 
-  private preparePage(page: Page): void {
+  private async preparePage(page: Page): Promise<void> {
     page.setDefaultTimeout(10_000);
     page.setDefaultNavigationTimeout(45_000);
+    // Headless app windows ignore --window-size and start near 800x500, where Flow switches to
+    // a compact layout: tile menus lose their download submenu and videos never mount on hover.
+    const width = await page.evaluate(() => window.innerWidth).catch(() => 0);
+    if (width > 0 && width < 1_200) await page.setViewportSize({ width: 1_600, height: 1_000 }).catch(() => undefined);
   }
 }

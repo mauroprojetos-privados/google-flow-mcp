@@ -1,4 +1,4 @@
-export const FLOW_URL = "https://labs.google/fx/tools/flow";
+export const FLOW_URL = "https://flow.google.com/";
 
 export type MediaType = "video" | "image";
 export type UpscaleFactor = string;
@@ -92,6 +92,7 @@ export interface FlowJob {
   chosenUpscale?: string;
   upscaleSubmitted?: boolean;
   upscaleBaselineMediaKeys?: string[];
+  upscaleBaselineFailureSignals?: number;
   outputDirectory: string;
   downloadRequested?: boolean;
   fileName?: string;
@@ -99,9 +100,14 @@ export interface FlowJob {
   mediaProbe?: MediaProbe[];
   error?: string;
   diagnosticScreenshot?: string;
-  creditConfirmationMode?: "auto_approve";
+  /** direct_generation = submitted from Flow's standard generator (Agent mode is turned off). */
+  creditConfirmationMode?: "auto_approve" | "direct_generation";
+  /** The cost line Flow showed in the settings popover before submission. */
+  creditEstimate?: string;
   baselineMediaCount?: number;
   baselineMediaKeys?: string[];
+  /** Failure messages already on the page before submit; only new ones fail the job. */
+  baselineFailureSignals?: number;
   generatedAssets?: MediaAssetIdentity[];
   createdAt: string;
   updatedAt: string;
@@ -137,6 +143,10 @@ export interface UiCapabilities {
   };
   aspectRatiosByMedia?: { image: string[]; video: string[] };
   outputCountsByMedia?: { image: number[]; video: number[] };
+  durationsByMedia?: { image: number[]; video: number[] };
+  videoResolutions?: string[];
+  videoModes?: string[];
+  creditEstimateByMedia?: { image?: string | undefined; video?: string | undefined };
   visibleModels: string[];
   visibleAspectRatios: string[];
   visibleDurations: number[];
@@ -163,10 +173,16 @@ export interface CreateCharacterRequest {
 }
 
 export interface CharacterResult {
-  status: "created" | "ui_discovered" | "error";
+  /**
+   * created = the portrait rendered and the editor was closed with Done; submitted = Flow accepted
+   * the prompt but the portrait was still rendering; ui_discovered = nothing was submitted.
+   */
+  status: "created" | "submitted" | "ui_discovered";
+  characterId?: string | undefined;
   characterName?: string | undefined;
   description: string;
   referenceImagesCount: number;
+  appliedSettings?: string[] | undefined;
   message?: string | undefined;
   elements?: UiElementInventory | undefined;
   screenshot?: string | undefined;
@@ -185,16 +201,19 @@ export interface CharacterListResult {
 
 export interface CreateSceneRequest {
   accountId?: string | undefined;
-  description: string;
-  referenceFiles?: string[] | undefined;
+  /** Completed or ready video jobs whose tracked clips are added to the scene, in order. */
+  videoJobIds: string[];
+  /** Optional scene name; Flow names new scenes "Untitled Scene <timestamp>". */
+  name?: string | undefined;
 }
 
 export interface SceneResult {
-  status: "created" | "ui_discovered" | "error";
-  description: string;
-  referenceFilesCount: number;
+  /** created = a new scene holds every requested clip. */
+  status: "created";
+  sceneName: string;
+  clipsAdded: number;
+  projectUrl: string;
   message?: string | undefined;
-  elements?: UiElementInventory | undefined;
   screenshot?: string | undefined;
 }
 
@@ -206,15 +225,22 @@ export interface GridArchitectRequest {
   visualLogic?: string | undefined;
   shotCount?: number | undefined;
   referenceFiles?: string[] | undefined;
+  timeoutSeconds?: number | undefined;
+  outputDirectory?: string | undefined;
+  fileName?: string | undefined;
 }
 
 export interface GridArchitectResult {
-  status: "submitted" | "ui_discovered" | "error";
+  /** completed = the applet finished its run; submitted = still generating when the wait ended. */
+  status: "completed" | "submitted" | "ui_discovered";
+  framesGenerated?: number | undefined;
+  downloadedFile?: string | undefined;
   themePrompt: string;
   engine?: string | undefined;
   ratio?: string | undefined;
   visualLogic?: string | undefined;
   shotCount?: number | undefined;
+  appliedSettings: string[];
   message?: string | undefined;
   elements?: UiElementInventory | undefined;
   screenshot?: string | undefined;
@@ -224,6 +250,9 @@ export interface ToolItem {
   name: string;
   description?: string | undefined;
   href?: string | undefined;
+  author?: string | undefined;
+  /** Gallery tab: the user's own tools, community tools or Google templates. */
+  source?: "my_tools" | "community" | "templates" | undefined;
 }
 
 export interface ToolListResult {

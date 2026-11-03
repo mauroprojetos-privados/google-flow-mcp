@@ -67,3 +67,42 @@ test("cookie bridge queues a session before the completion tool starts waiting",
   assert.equal(session.cookies[0]?.value, "queued");
   assert.equal(bridge.status().queuedSession, false);
 });
+
+const SESSION_BODY = JSON.stringify({ cookies: [{ name: "SID", value: "x", domain: ".google.com", path: "/" }] });
+
+async function postSession(port: number): Promise<Response> {
+  return fetch(`http://127.0.0.1:${port}/session`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: ORIGIN },
+    body: SESSION_BODY,
+  });
+}
+
+test("cookie bridge rejects sessions nobody asked for", async (context) => {
+  const bridge = new CookieBridge([0]);
+  context.after(async () => bridge.close());
+  const port = await bridge.start();
+  assert.equal((await postSession(port)).status, 409);
+  assert.equal(bridge.status().queuedSession, false);
+});
+
+test("a second session for the same connection discards both", async (context) => {
+  const bridge = new CookieBridge([0]);
+  context.after(async () => bridge.close());
+  const port = await bridge.start();
+  const connection = bridge.armForSession(30);
+  assert.equal((await postSession(port)).status, 200);
+  assert.equal((await postSession(port)).status, 409);
+  assert.equal(bridge.status().queuedSession, false);
+  assert.throws(() => bridge.assertSessionReady(connection.connectionId), /missing, expired/);
+});
+
+test("re-arming drops a session queued for the previous connection", async (context) => {
+  const bridge = new CookieBridge([0]);
+  context.after(async () => bridge.close());
+  const port = await bridge.start();
+  bridge.armForSession(30);
+  assert.equal((await postSession(port)).status, 200);
+  const next = bridge.armForSession(30);
+  assert.throws(() => bridge.assertSessionReady(next.connectionId), /has not sent/);
+});
