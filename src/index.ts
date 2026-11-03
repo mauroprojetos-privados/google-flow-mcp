@@ -10,7 +10,7 @@ import { errorText } from "./errors.js";
 import { FlowAdapter } from "./flow-adapter.js";
 import { FLOW_SECTIONS, type FlowSection } from "./navigation.js";
 import { assertExistingFiles, requireAbsoluteDirectory } from "./paths.js";
-import { FlowStore } from "./store.js";
+import { FlowStore, isRecoverableAccount } from "./store.js";
 import type { FlowJob, GenerationRequest, UiCapabilities } from "./types.js";
 
 const store = new FlowStore();
@@ -128,13 +128,20 @@ server.registerTool(
     try {
       const accounts = await store.listAccounts();
       const connectedAccountIds = accounts.accounts.filter((account) => account.connectionStatus === "connected").map((account) => account.id);
-      const readyForGeneration = Boolean(accounts.defaultAccountId && connectedAccountIds.includes(accounts.defaultAccountId));
+      const defaultAccount = accounts.accounts.find((account) => account.id === accounts.defaultAccountId);
+      // A previously connected default whose last check looked signed out is re-verified by the
+      // next tool call instead of forcing the user through the extension again.
+      const sessionRecheckPending = Boolean(defaultAccount && isRecoverableAccount(defaultAccount));
+      const readyForGeneration = Boolean(defaultAccount && (connectedAccountIds.includes(defaultAccount.id) || sessionRecheckPending));
       return ok({
         ...accounts,
         connectedAccountIds,
         readyForGeneration,
+        sessionRecheckPending,
         connectionRequired: !readyForGeneration,
-        agentInstruction: readyForGeneration
+        agentInstruction: sessionRecheckPending
+          ? `Use '${accounts.defaultAccountId}': its saved session is re-verified automatically on the next tool call (call flow_inspect_account). Start the begin/complete account connection only if a tool then returns login_required.`
+          : readyForGeneration
           ? `ACCOUNT IS ALREADY CONNECTED. Use '${accounts.defaultAccountId}'. Call flow_inspect_account next. DO NOT call flow_begin_account_connection, flow_complete_account_connection, flow_login_bridge_status, PowerShell, or browser/computer-use tools.`
           : "No verified default account exists. Call flow_begin_account_connection, STOP and tell the user to click Connect Flow in the extension, then wait for their reply before calling flow_complete_account_connection.",
       });

@@ -241,7 +241,7 @@ export class FlowAdapter {
     const account = await this.store.requireAccount(accountId);
     return this.browsers.runExclusive(account.id, async () => {
       const page = await this.readyPage(account.id, false);
-      const access = await this.waitForAccessState(page, 8_000);
+      const access = await this.confirmAccessState(page);
       if (access.workspaceAvailable) await this.store.markAccountConnected(account.id, false);
       else if (access.signedIn) {
         await this.store.markAccountAccessUnavailable(account.id, "Flow opened its public landing page instead of the generation workspace.");
@@ -275,9 +275,9 @@ export class FlowAdapter {
       const capabilities = await this.readGenerationCapabilities(page);
       const videos = this.mediaLocator(page, "video");
       const upscaleOptions = (await videos.count()) > 0
-        ? await this.readVideoDownloadOptions(page, videos.last()).catch(() => [])
+        ? await this.readVideoDownloadOptions(page, videos.first()).catch(() => [])
         : [];
-      await page.keyboard.press("Escape").catch(() => undefined);
+      await this.dismissOverlays(page);
       const screenshot = this.store.diagnosticPath(`inspect-${account.id}`);
       await page.screenshot({ path: screenshot, fullPage: false });
       return {
@@ -460,7 +460,16 @@ export class FlowAdapter {
   private async finalizeReadyJob(page: Page, job: FlowJob, timeoutSeconds: number): Promise<FlowJob> {
     if (job.mediaType === "video" && job.upscale !== "none" && !job.chosenUpscale) {
       // upscaleLatest moves the job to "upscaling" only after an offered option was chosen.
-      const upscaled = await this.upscaleLatest(page, job, job.upscale, timeoutSeconds);
+      let upscaled: boolean;
+      try {
+        upscaled = await this.upscaleLatest(page, job, job.upscale, timeoutSeconds);
+      } catch (error) {
+        // The clip itself is fine: deliver the original and report why the upscale was refused.
+        await this.dismissOverlays(page);
+        if (!(error instanceof FlowError) || error.code !== "unsupported_option") throw error;
+        await this.store.updateJob(job, job.status, { upscaleError: error.message, upscale: "none" });
+        upscaled = true;
+      }
       if (!upscaled || job.status === "completed") return job;
     }
     if (job.downloadRequested) {
@@ -481,7 +490,7 @@ export class FlowAdapter {
     }
     await page.waitForTimeout(1_000);
     if (requireLogin) {
-      const access = await this.waitForAccessState(page, 8_000);
+      const access = await this.confirmAccessState(page, url);
       if (!access.signedIn) {
         await this.store.markAccountNeedsReconnect(accountId, "The saved Flow session is signed out.");
         throw new FlowError(
@@ -514,6 +523,17 @@ export class FlowAdapter {
     const workspaceAvailable = await this.hasWorkspace(page);
     const signedIn = await this.isSignedIn(page);
     return classifyPageAccess(signedIn, workspaceAvailable);
+  }
+
+  /**
+   * Google rotates session cookies and Flow can briefly render its public page while loading, so a
+   * single signed-out reading is retried on a fresh load before the saved session is given up.
+   */
+  private async confirmAccessState(page: Page, url?: string): Promise<PageAccessState> {
+    const first = await this.waitForAccessState(page, 8_000);
+    if (first.workspaceAvailable) return first;
+    await page.goto(url || FLOW_URL, { waitUntil: "domcontentloaded" }).catch(() => undefined);
+    return this.waitForAccessState(page, 15_000);
   }
 
   private async waitForAccessState(page: Page, timeoutMs: number): Promise<PageAccessState> {
@@ -575,6 +595,8 @@ export class FlowAdapter {
   }
 
   private async openProject(page: Page, projectName?: string): Promise<void> {
+    // A menu left open by an earlier operation would swallow every click on this page.
+    await this.dismissOverlays(page);
     // A project URL (e.g. a job manifest's flowProjectUrl) targets that exact project.
     if (projectName && flowProjectId(projectName)) {
       const target = canonicalFlowProjectUrl(projectName);
@@ -843,23 +865,56 @@ export class FlowAdapter {
     }
   }
 
+  /**
+   * The prompt's "+" (Add ingredients) opens Flow's asset picker. "Upload media" adds the file to
+   * the project's assets; the new asset must then be selected and confirmed with "Add to prompt",
+   * which turns it into an ingredient chip in the prompt box.
+   */
   private async attachReferences(page: Page, files: string[]): Promise<void> {
     if (!files.length) return;
     for (const file of files) await access(file);
-    let input = page.locator('input[type="file"]');
-    if ((await input.count()) === 0) {
+    const chips = page.locator("flow-base-prompt-box flow-ingredient-chip");
+    for (const file of files) {
+      const chipsBefore = await chips.count();
       const add = await firstVisible([
-        page.getByRole("button", { name: /add.*(?:image|media|ingredient|reference|frame)|upload/i }),
-        page.getByText(/add.*(?:image|media|ingredient|reference|frame)|upload/i),
+        page.getByRole("button", { name: /add ingredients/i }).last(),
+        page.locator("flow-base-prompt-box button").filter({ has: page.locator(ICON, { hasText: /^add$/ }) }).first(),
       ]);
-      if (add) await add.click();
-      input = page.locator('input[type="file"]');
+      if (!add) throw new FlowError("ui_changed", "Reference files were supplied, but Flow's add-ingredients control could not be found. Nothing was submitted.");
+      await add.click();
+      const pane = page.locator(".cdk-overlay-pane").filter({ has: page.getByRole("listbox") }).last();
+      const upload = pane.locator("button").filter({ has: page.locator(ICON, { hasText: /^upload$/ }) }).first();
+      await upload.waitFor({ state: "visible", timeout: 8_000 }).catch(() => undefined);
+      if (!(await upload.isVisible().catch(() => false))) {
+        await this.dismissOverlays(page);
+        throw new FlowError("ui_changed", "Flow's asset picker did not offer Upload media. Nothing was submitted.");
+      }
+      // Uploaded assets are listed by file name, newest first.
+      const stem = path.basename(file, path.extname(file)).slice(0, 12);
+      const matching = pane.getByRole("option").filter({ hasText: stem });
+      const matchesBefore = await matching.count();
+      const chooser = page.waitForEvent("filechooser", { timeout: 10_000 });
+      await upload.click();
+      await (await chooser).setFiles(file);
+      const deadline = Date.now() + 90_000;
+      while (Date.now() < deadline && await matching.count() <= matchesBefore) await page.waitForTimeout(500);
+      if (await matching.count() <= matchesBefore) {
+        await this.dismissOverlays(page);
+        throw new FlowError("ui_changed", `Flow did not list the uploaded '${path.basename(file)}' in its asset picker. Nothing was submitted.`);
+      }
+      await matching.first().click();
+      const confirm = pane.locator("button").filter({ hasText: /add to prompt/i }).first();
+      await confirm.waitFor({ state: "visible", timeout: 10_000 }).catch(() => undefined);
+      const readyBy = Date.now() + 60_000;
+      while (Date.now() < readyBy && !(await confirm.isEnabled().catch(() => false))) await page.waitForTimeout(500);
+      await confirm.click();
+      const attachedBy = Date.now() + 20_000;
+      while (Date.now() < attachedBy && await chips.count() <= chipsBefore) await page.waitForTimeout(500);
+      await this.dismissOverlays(page);
+      if (await chips.count() <= chipsBefore) {
+        throw new FlowError("ui_changed", `Flow did not show '${path.basename(file)}' as an ingredient after Add to prompt. Nothing was submitted.`);
+      }
     }
-    if ((await input.count()) === 0) {
-      throw new FlowError("ui_changed", "Reference files were supplied, but Flow's file input could not be found.");
-    }
-    await input.last().setInputFiles(files);
-    await page.waitForTimeout(1_000);
   }
 
   private async fillPrompt(page: Page, prompt: string): Promise<void> {
@@ -998,14 +1053,19 @@ export class FlowAdapter {
 
       // A tile only shows its poster/image once Flow has finished the asset; pending tiles
       // render a progress placeholder without media.
-      const ready = video && video.readyState >= 1
+      // A tile still rendering shows a blurred placeholder image plus its progress ("1%").
+      const pending = /\b\d{1,3}\s*%/.test(tile.textContent ?? "");
+      const ready = !pending && (video && video.readyState >= 1
         ? Number.isFinite(video.duration) && video.duration > 0
-        : Boolean(image && image.complete && image.naturalWidth >= 128);
+        : Boolean(image && image.complete && image.naturalWidth >= 128));
       return { index, keys: [...new Set(keys)], ready, ...(sourceUrl ? { sourceUrl } : {}) };
     }));
   }
 
   private async stableMediaBaseline(page: Page, type: MediaType): Promise<MediaSnapshot[]> {
+    // The prompt renders before the gallery: an empty baseline taken too early would make every
+    // existing tile look like this job's output. Only an empty project waits the full 15 s.
+    await page.locator("flow-grid-tile-container").first().waitFor({ state: "attached", timeout: 15_000 }).catch(() => undefined);
     const deadline = Date.now() + 3_000;
     let previous = "";
     let stableRounds = 0;
@@ -1198,7 +1258,13 @@ export class FlowAdapter {
       .filter((option) => option.kind === "upscale" && option.available)
       .map((option) => option.id);
 
-    const chosen = chooseUpscaleOption(options, requested);
+    let chosen: string;
+    try {
+      chosen = chooseUpscaleOption(options, requested);
+    } catch (error) {
+      await this.dismissOverlays(page);
+      throw error;
+    }
     const failureBaseline = await this.failureSignals(page);
     await this.store.updateJob(job, "upscaling", {
       upscale: requested,
@@ -1441,36 +1507,43 @@ export class FlowAdapter {
         appliedSettings.push(`model=${request.model}`);
       }
 
+      if (referenceImages.length > 1) {
+        throw new FlowError(
+          "unsupported_option",
+          "Flow builds a character from one uploaded photo. Pass a single reference image. Nothing was submitted.",
+        );
+      }
       if (referenceImages.length) {
-        const upload = await firstVisible([page.getByRole("button", { name: /^upload$/i }), page.getByRole("button", { name: /upload/i })]);
+        // Upload creates the character straight from the photo; the description becomes its
+        // Character info, which Flow's agent uses when the character appears in scenes.
+        const upload = await firstVisible([page.getByRole("button", { name: /^upload$/i })]);
         if (!upload) throw new FlowError("ui_changed", "The New character page no longer exposes its Upload control. Nothing was submitted.");
         const chooser = page.waitForEvent("filechooser", { timeout: 10_000 });
         await upload.click();
-        await (await chooser).setFiles(referenceImages);
-        await page.waitForTimeout(2_000);
-        appliedSettings.push(`referenceImages=${referenceImages.length}`);
-      }
+        await (await chooser).setFiles(referenceImages[0]!);
+        appliedSettings.push("referenceImages=1");
+      } else {
+        const prompt = request.name ? `${request.name}: ${request.description}` : request.description;
+        await field.click();
+        await page.keyboard.press("ControlOrMeta+A");
+        await page.keyboard.insertText(prompt);
 
-      const prompt = request.name ? `${request.name}: ${request.description}` : request.description;
-      await field.click();
-      await page.keyboard.press("ControlOrMeta+A");
-      await page.keyboard.insertText(prompt);
-
-      const submit = await firstVisible([
-        page.getByRole("button", { name: /^start generation$/i }).last(),
-        page.locator("button").filter({ has: page.locator(ICON, { hasText: /^arrow_forward$/ }) }).last(),
-      ]);
-      if (!submit || !(await submit.isEnabled().catch(() => false))) {
-        return {
-          ...base,
-          status: "ui_discovered",
-          appliedSettings,
-          message: "The character was described, but Flow's generate control was missing or disabled. Nothing was submitted.",
-          elements: await this.detectInteractiveElements(page),
-          screenshot: await this.captureDiagnostic(page, "character-form"),
-        };
+        const submit = await firstVisible([
+          page.getByRole("button", { name: /^start generation$/i }).last(),
+          page.locator("button").filter({ has: page.locator(ICON, { hasText: /^arrow_forward$/ }) }).last(),
+        ]);
+        if (!submit || !(await submit.isEnabled().catch(() => false))) {
+          return {
+            ...base,
+            status: "ui_discovered",
+            appliedSettings,
+            message: "The character was described, but Flow's generate control was missing or disabled. Nothing was submitted.",
+            elements: await this.detectInteractiveElements(page),
+            screenshot: await this.captureDiagnostic(page, "character-form"),
+          };
+        }
+        await submit.click();
       }
-      await submit.click();
 
       // Submitting opens the character's editor (/character/<id>) while its portrait renders.
       const editorDeadline = Date.now() + 45_000;
@@ -1493,6 +1566,13 @@ export class FlowAdapter {
         await nameInput.fill(request.name);
         await nameInput.press("Enter").catch(() => undefined);
         appliedSettings.push(`name=${request.name}`);
+      }
+      if (referenceImages.length) {
+        const info = page.getByRole("textbox", { name: /character personality/i }).or(page.locator("textarea")).first();
+        if (await info.isVisible().catch(() => false)) {
+          await info.fill(request.description);
+          appliedSettings.push("characterInfo=description");
+        }
       }
       // The portrait is ready once its own download control appears.
       const portraitReady = await page.getByRole("button", { name: /download image/i }).first()
@@ -1714,12 +1794,7 @@ export class FlowAdapter {
       const unified = await firstVisible([app.locator("button").filter({ hasText: /unified theme/i })]);
       if (unified) await unified.click();
       if (request.referenceFiles?.length) {
-        const input = app.locator('input[type="file"]');
-        if (!(await input.count())) {
-          throw new FlowError("unsupported_option", "Grid Architect's global references could not be attached in the current applet. Nothing was submitted.");
-        }
-        await input.first().setInputFiles(request.referenceFiles);
-        await page.waitForTimeout(2_000);
+        for (const file of request.referenceFiles) await this.attachGridReference(page, app, file);
         appliedSettings.push(`referenceFiles=${request.referenceFiles.length}`);
       }
       const prompt = await firstVisible([app.locator("textarea")]);
@@ -1808,6 +1883,55 @@ export class FlowAdapter {
       await page.waitForTimeout(1_000);
     }
     return null;
+  }
+
+  /**
+   * GLOBAL REFERENCES is a dashed "+" tile in the applet. It opens either the OS file chooser or
+   * Flow's asset picker (Upload media → Add to prompt); either way a thumbnail appears in the section.
+   */
+  private async attachGridReference(page: Page, app: Frame, file: string): Promise<void> {
+    await access(file);
+    const label = app.getByText(/global references/i).first();
+    if (!(await label.isVisible().catch(() => false))) {
+      throw new FlowError("unsupported_option", "Grid Architect no longer exposes GLOBAL REFERENCES. Nothing was submitted.");
+    }
+    const section = label.locator("xpath=ancestor::*[.//button][1]");
+    const thumbnails = () => section.locator("img").count().catch(() => 0);
+    const before = await thumbnails();
+    const add = label.locator("xpath=following::button[1]");
+    await add.scrollIntoViewIfNeeded().catch(() => undefined);
+    const chooser = page.waitForEvent("filechooser", { timeout: 6_000 }).catch(() => null);
+    await add.click();
+    const directChooser = await chooser;
+    if (directChooser) {
+      await directChooser.setFiles(file);
+    } else {
+      const pane = page.locator(".cdk-overlay-pane").filter({ has: page.getByRole("listbox") }).last();
+      const upload = pane.locator("button").filter({ has: page.locator(ICON, { hasText: /^upload$/ }) }).first();
+      if (!(await upload.isVisible().catch(() => false))) {
+        await this.dismissOverlays(page);
+        throw new FlowError("ui_changed", "Grid Architect's reference control opened neither a file chooser nor Flow's asset picker. Nothing was submitted.");
+      }
+      const stem = path.basename(file, path.extname(file)).slice(0, 12);
+      const matching = pane.getByRole("option").filter({ hasText: stem });
+      const matchesBefore = await matching.count();
+      const pickerChooser = page.waitForEvent("filechooser", { timeout: 10_000 });
+      await upload.click();
+      await (await pickerChooser).setFiles(file);
+      const listedBy = Date.now() + 90_000;
+      while (Date.now() < listedBy && await matching.count() <= matchesBefore) await page.waitForTimeout(500);
+      await matching.first().click();
+      const confirm = pane.locator("button").filter({ hasText: /add|insert|select|use/i }).last();
+      const readyBy = Date.now() + 60_000;
+      while (Date.now() < readyBy && !(await confirm.isEnabled().catch(() => false))) await page.waitForTimeout(500);
+      await confirm.click();
+    }
+    const attachedBy = Date.now() + 60_000;
+    while (Date.now() < attachedBy && await thumbnails() <= before) await page.waitForTimeout(500);
+    await this.dismissOverlays(page);
+    if (await thumbnails() <= before) {
+      throw new FlowError("ui_changed", `Grid Architect did not show '${path.basename(file)}' as a global reference. Nothing was submitted.`);
+    }
   }
 
   private async waitForGridArchitect(page: Page, app: Frame, generate: Locator, timeoutMs: number): Promise<boolean> {

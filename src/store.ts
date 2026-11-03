@@ -63,14 +63,28 @@ export class FlowStore {
     for (const account of file.accounts) {
       account.connectionStatus ??= account.headlessAfterLogin ? "connected" : "unverified";
     }
-    const connected = file.accounts
-      .filter((account) => account.connectionStatus === "connected")
-      .sort((left, right) => this.accountRecency(right).localeCompare(this.accountRecency(left)));
-    if (!file.defaultAccountId || !connected.some((account) => account.id === file.defaultAccountId)) {
-      if (connected[0]) file.defaultAccountId = connected[0].id;
-      else delete file.defaultAccountId;
-    }
+    this.chooseDefaultAccount(file);
     return file;
+  }
+
+  /**
+   * A verified connected account wins; otherwise the default stays on an account whose saved
+   * session only needs re-checking, so a transient signed-out page never forces a new login.
+   */
+  private chooseDefaultAccount(file: AccountsFile): void {
+    const byRecency = (accounts: AccountRecord[]) =>
+      [...accounts].sort((left, right) => this.accountRecency(right).localeCompare(this.accountRecency(left)));
+    const current = file.accounts.find((account) => account.id === file.defaultAccountId);
+    if (current?.connectionStatus === "connected") return;
+    const connected = byRecency(file.accounts.filter((account) => account.connectionStatus === "connected"));
+    if (connected[0]) {
+      file.defaultAccountId = connected[0].id;
+      return;
+    }
+    if (current && isRecoverableAccount(current)) return;
+    const recoverable = byRecency(file.accounts.filter(isRecoverableAccount));
+    if (recoverable[0]) file.defaultAccountId = recoverable[0].id;
+    else delete file.defaultAccountId;
   }
 
   async ensureAccount(accountId: string, label?: string, options: AccountOptions = {}): Promise<AccountRecord> {
@@ -165,7 +179,9 @@ export class FlowStore {
 
   async requireConnectedAccount(accountId?: string): Promise<AccountRecord> {
     const account = await this.requireAccount(accountId);
-    if (account.connectionStatus === "connected") return account;
+    // A previously connected session is re-verified by the browser on use: it either reaches the
+    // workspace (and is marked connected again) or fails with login_required.
+    if (account.connectionStatus === "connected" || isRecoverableAccount(account)) return account;
     if (account.connectionStatus === "access_unavailable") {
       throw new FlowError(
         "flow_access_unavailable",
@@ -316,15 +332,9 @@ export class FlowStore {
       account.lastValidatedAt = new Date().toISOString();
       if (error) account.lastValidationError = error;
       else delete account.lastValidationError;
-      if (connectionStatus === "connected" && makeDefault) {
-        file.defaultAccountId = account.id;
-      } else if (connectionStatus !== "connected" && file.defaultAccountId === account.id) {
-        const fallback = file.accounts
-          .filter((item) => item.id !== account.id && item.connectionStatus === "connected")
-          .sort((left, right) => this.accountRecency(right).localeCompare(this.accountRecency(left)))[0];
-        if (fallback) file.defaultAccountId = fallback.id;
-        else delete file.defaultAccountId;
-      }
+      if (connectionStatus === "connected") account.lastConnectedAt = account.lastValidatedAt;
+      if (connectionStatus === "connected" && makeDefault) file.defaultAccountId = account.id;
+      this.chooseDefaultAccount(file);
       await atomicWriteJson(this.accountsFile, file);
     });
   }
@@ -348,4 +358,9 @@ export class FlowStore {
     }
     return url.toString().replace(/\/$/, "");
   }
+}
+
+/** Signed out at the last check, but its profile has reached Flow before: worth re-checking on use. */
+export function isRecoverableAccount(account: AccountRecord): boolean {
+  return account.connectionStatus === "needs_reconnect" && Boolean(account.lastConnectedAt || account.headlessAfterLogin);
 }

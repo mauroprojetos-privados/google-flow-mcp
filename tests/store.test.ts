@@ -100,3 +100,21 @@ test("CDP account attachment is localhost-only and persisted", async (context) =
     /localhost/,
   );
 });
+
+test("a previously connected session stays the default and usable until a re-check confirms it", async (context) => {
+  const temporary = await mkdtemp(path.join(os.tmpdir(), "flow-mcp-store-recover-"));
+  context.after(async () => rm(temporary, { recursive: true, force: true }));
+  const store = new FlowStore(temporary);
+  await store.ensureAccount("personal", "Personal");
+  await store.markAccountConnected("personal");
+  await store.markAccountNeedsReconnect("personal", "signed-out page while loading");
+
+  const accounts = await store.listAccounts();
+  assert.equal(accounts.defaultAccountId, "personal");
+  assert.equal((await store.requireConnectedAccount()).id, "personal");
+  assert.ok((await store.requireAccount("personal")).lastConnectedAt);
+
+  await store.ensureAccount("fresh", "Never connected");
+  await store.markAccountNeedsReconnect("fresh", "never reached Flow");
+  await assert.rejects(() => store.requireConnectedAccount("fresh"), /not a verified connected session/);
+});

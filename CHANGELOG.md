@@ -28,6 +28,11 @@ All notable changes to Google Flow MCP are documented here.
 
 ### Fixed
 
+- The saved login persists like a normal browser profile: a single signed-out reading is retried on a fresh load, and an account that has connected before keeps the default and is re-verified on its next use (`sessionRecheckPending` in `flow_list_accounts`) instead of demanding a new extension connection; only a confirmed signed-out session returns `login_required`
+- Reference files are attached through Flow's asset picker (Upload media → select the upload → Add to prompt) and confirmed as ingredient chips; `flow_create_character` builds the character from one uploaded photo and stores the description as Character info; `flow_grid_architect` attaches global references
+- A gallery tile still rendering (progress percentage) is never taken as the job's output, and the media baseline waits for the project gallery to load, so existing tiles cannot be mistaken for new output
+- A requested inline upscale the clip does not offer delivers the original clip and records `upscaleError` instead of failing the job; asset menus are always closed afterwards
+- `flow_inspect_account` reads upscale options from the newest video (Flow lists newest first)
 - The server shuts down when its MCP client disconnects (stdin end or transport close) instead of keeping the bridge port, managed Chromium and session file alive; a hung browser cannot block exit for more than 10 seconds
 - Managed Chromium is closed with `Browser.close` and given time to exit instead of being killed, so Google session cookies are flushed and the next launch stays signed in
 - Headless Chromium gets a desktop viewport; at its ~800x500 default Flow switches to a compact layout without download submenus or hover video playback

@@ -282,6 +282,10 @@ Flow keeps these inside each project, so the MCP opens the project first:
 
 These tools return `status: "ui_discovered"` (with the visible controls and a screenshot) when the UI could not be completed, in which case nothing was submitted. A requested model, ratio, visual logic or shot count that the current UI does not offer fails with `unsupported_option` before any credits are spent.
 
+### Connect once
+
+The Google session lives in the account's own managed Chromium profile (`%LOCALAPPDATA%\flow-mcp\profiles\<accountId>` on Windows), which the MCP always closes gracefully so Chromium saves its cookies. You connect through the extension once; later calls reuse that profile. If a check ever sees Flow signed out, the MCP reloads and checks again, and the account stays usable (`sessionRecheckPending`) until a real use confirms the session expired. Only then does a tool return `login_required` and ask for **Connect Flow** again.
+
 `flow_list_accounts` returns `connectionStatus`, `connectedAccountIds`, `defaultAccountId`, and an explicit next action. After a successful connection, that account automatically becomes the verified default. Generation and inspection calls may omit `accountId` to use it; provide an ID only when the user deliberately selects another connected account.
 
 ### Exact job-to-asset downloads

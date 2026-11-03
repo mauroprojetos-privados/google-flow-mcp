@@ -27,6 +27,8 @@ export interface AccountRecord {
   connectionStatus?: AccountConnectionStatus;
   lastValidatedAt?: string;
   lastValidationError?: string;
+  /** Last time this account's saved session reached the Flow workspace. */
+  lastConnectedAt?: string;
 }
 
 export interface AccountOptions {
@@ -93,6 +95,8 @@ export interface FlowJob {
   upscaleSubmitted?: boolean;
   upscaleBaselineMediaKeys?: string[];
   upscaleBaselineFailureSignals?: number;
+  /** Why a requested upscale was not applied; the original clip was delivered instead. */
+  upscaleError?: string;
   outputDirectory: string;
   downloadRequested?: boolean;
   fileName?: string;

@@ -11,7 +11,7 @@ The google-flow MCP drives Flow (`flow.google.com`) in its own browser. Every op
 
 ## Workflow
 
-1. `flow_list_accounts`. If `readyForGeneration` is false, follow its `agentInstruction` (connection needs the user's click in the extension; stop and wait).
+1. `flow_list_accounts`. If `readyForGeneration` is true (also when `sessionRecheckPending` is true), go on: the saved session is re-checked automatically. Only when it is false, or a tool returns `login_required`, follow the connection steps (the user clicks Connect Flow in the extension; stop and wait).
 2. `flow_inspect_account` once per conversation. Use only its IDs: `models.video[].id`, `aspectRatiosByMedia.video`, `durationsByMedia.video`, `outputCountsByMedia.video`, upscale options.
 3. Map the request to options with the table below, write the prompt, then call `flow_generate_video` with `confirmCreditSpend: true`. A direct request to make the video **is** the authorization; do not stop to ask again.
 4. `status: "processing"` → poll `flow_job_status {jobId, waitSeconds: 60}` with the same `jobId` until `completed`/`failed`. Never resubmit.
@@ -28,13 +28,14 @@ The google-flow MCP drives Flow (`flow.google.com`) in its own browser. Every op
 | alta resolução, HD, 1080p | `upscale: "highest_available"` (generation is 720p; 1080p is an upscale; 4K is usually upgrade-locked) |
 | several takes / variações | `outputs` 2–4 (each output costs credits) |
 
-`flow_inspect_account` reflects the model currently selected in Flow, so a listed duration can still be refused for another model. If an explicit request cannot be met exactly (`unsupported_option`), say what is offered and let the user choose. Never silently substitute.
+`flow_inspect_account` reflects the model currently selected in Flow, so a listed duration can still be refused for another model (Veo 3.1 Lite has no duration control at all and renders ~8 s: omit `durationSeconds` for it). If an explicit request cannot be met exactly (`unsupported_option`), say what is offered and let the user choose. Never silently substitute.
 
 ## Files and paths
 
 - `outputDirectory` must be **absolute in the server's OS**. The server normally runs on Windows: use `D:\projetos\app\public\videos`, not `/mnt/d/...` or a relative path.
 - `fileName` is a **stem without extension**. The MCP saves `<fileName>-<jobId first 8>.mp4`; with an upscale it saves `<fileName>-<jobId first 8>-<factor>.mp4` (e.g. `-1080p`) instead, plus a `<...>.flow.json` manifest. Always read the real path from `downloadedFiles` before telling the user (e.g. for Remotion's `staticFile('videos/<that name>')`).
-- If the upscale inside `flow_generate_video` fails, the clip still exists in Flow: `flow_download_job` gets the original and `flow_upscale_video` retries the upscale with another factor.
+- If the requested upscale is not offered, `flow_generate_video` still delivers the original and sets `upscaleError` on the job; tell the user which resolution they got.
+- `referenceFiles` (absolute paths) become ingredients of the prompt: say in the prompt how to use them ("the mug from the reference"). Each upload is also added to the project's assets.
 
 ## Finding earlier videos
 

@@ -17,7 +17,7 @@
 
 | Tool | Arguments | Notes |
 |---|---|---|
-| 💳 `flow_generate_video` | `prompt`, `model` (id or `ui-default`), `aspectRatio` (`16:9`/`9:16`/`ui-default`), `durationSeconds?`, `outputs` 1–4, `referenceFiles[]` (absolute), `upscale` (`none`/`1080p`/`highest_available`), `outputDirectory` (absolute), `fileName?` (stem), `download` (default true), `flowProject?` (dashboard name or project URL), `timeoutSeconds` (default 600) | Returns the job after a short wait. `creditEstimate` shows the cost Flow displayed. |
+| 💳 `flow_generate_video` | `prompt`, `model` (id or `ui-default`), `aspectRatio` (`16:9`/`9:16`/`ui-default`), `durationSeconds?`, `outputs` 1–4, `referenceFiles[]` (absolute), `upscale` (`none`/`1080p`/`highest_available`), `outputDirectory` (absolute), `fileName?` (stem), `download` (default true), `flowProject?` (dashboard name or project URL), `timeoutSeconds` (default 600) | Returns the job after a short wait. `creditEstimate` shows the cost Flow displayed (e.g. Omni 4 s x1 = 7, Veo 3.1 Lite x1 = 10). A refused inline upscale leaves `upscaleError` and delivers the original. |
 | 💳 `flow_generate_image` | same without `durationSeconds`/`upscale`; ratios `16:9`, `4:3`, `1:1`, `3:4`, `9:16` | Image models: `nano-banana-2-1` (0 credits at the time of writing), `nano-banana-pro`, `nano-banana-2-lite`. |
 | `flow_job_status` | `jobId`, `waitSeconds?` (0–60) | Poll until `completed`/`failed`; finalizes the authorized download. |
 | 💳 `flow_upscale_video` | `jobId`, `factor` (`1080p`, `highest_available`…), `timeoutSeconds` | Job must be `ready`/`completed`. Adds `<stem>-<jobId8>-<factor>.mp4` to `downloadedFiles`. A refused factor leaves the job intact. |
@@ -29,7 +29,7 @@ Job statuses: `configuring` → `submitted` → `processing` → `ready` → `co
 
 | Tool | Arguments | Notes |
 |---|---|---|
-| 💳 `flow_create_character` | `description`, `name?`, `referenceImages[]?` (absolute), `model?` | Generates the portrait, names it, saves it. `status: "created"` + `characterId`. |
+| 💳 `flow_create_character` | `description`, `name?`, `referenceImages[]?` (at most one absolute path), `model?` | Without a photo, generates the portrait from the description; with one photo, builds the character from it and stores the description as Character info. Names it and saves it: `status: "created"` + `characterId`. |
 | `flow_list_characters` | — | Characters in the current project. |
 | `flow_create_scene` | `videoJobIds[]` (same project, in order), `name?` | New scene timeline from generated clips. No credits, no file. |
 | 💳 `flow_grid_architect` | `themePrompt`, `engine?` (`Nano Banana 2`/`Nano Banana Pro`), `ratio?`, `visualLogic?` (`Ultra Realistic`, `Cinematic Movie`, `Film Noir`, `Anime / Manga`, `Style from References`), `shotCount?` (4 or 9), `referenceFiles[]?`, `outputDirectory?`, `fileName?`, `timeoutSeconds` | Consistent shot grid; `downloadedFile` when `outputDirectory` is set. Useful as storyboard or reference frames before video. |

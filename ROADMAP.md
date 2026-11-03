@@ -19,17 +19,19 @@ Run against a real PRO account through Windows Chrome, headless managed Chromium
 | `flow_grid_architect` | 4-shot Cinematic Movie grid completed and saved |
 | `flow_list_tools` / `flow_discover_ui` | My Tools, Community, Templates listed; sections scanned |
 | Session persistence | Signed-in session survived 15+ consecutive managed-browser restarts |
+| Veo 3.1 Lite (2026-11-03) | 9:16 clip with inline `highest_available` upscale delivered at 1080x1920, ~8 s, AAC audio (10 credits). Veo 3.1 Lite exposes no duration control: `durationSeconds` is refused before submission |
+| Multiple outputs | `outputs: 2` image job tracked and downloaded both tiles (`-1.jpg`, `-2.jpg`) |
+| Reference uploads | Prompt references (asset picker → Upload media → Add to prompt), character from one uploaded photo, Grid Architect global reference — all preserved the referenced object |
+| Project selection | `flowProject` by dashboard name and by project URL |
+| Inline upscale refusal | `upscale: "4k"` on a plan without 4K delivered the original clip with `upscaleError`, job `completed` |
+| Fresh connection → restart (2026-11-03) | New account connected through the extension, then a new MCP process reopened its profile headless and reached the workspace without signing in again |
+| Session self-healing | An account demoted to `needs_reconnect` was re-verified on its next use and returned to `connected` without the extension |
 
 ## Pending validation
 
-- [ ] **Fresh connection → restart.** Run `flow_begin_account_connection` → Connect Flow → `flow_complete_account_connection`, then `flow_inspect_account` in a new MCP process. Confirms that the graceful `Browser.close` fix keeps the session after the post-login restart (the restart path was only validated with a profile that had already been closed cleanly).
-- [ ] **Reference uploads.** `flow_generate_video`/`flow_generate_image` with `referenceFiles`, `flow_create_character` with `referenceImages` (the Upload control), and `flow_grid_architect` with `referenceFiles` (Global References). None were exercised on the new UI.
+- [ ] **Veo 3.1 Fast/Quality.** Only Lite and Omni were generated; confirm their duration controls and cost.
 - [ ] **Credit cost of upscale and Grid Architect.** Flow shows no estimate before these run; record the real cost from the account's credit balance.
-- [ ] **Veo 3.1 models.** Only Omni 1.1 Flash was generated; run one Veo 3.1 Lite/Fast clip and confirm model selection, duration and download.
-- [ ] **Multiple outputs.** `outputs: 2+` for video and image (tracking several new tiles from one submission).
-- [ ] **Language-independent UI.** The account ran in English; verify a pt-BR/es Flow UI (model menu, credit line, scene placeholder "Creating...", character name field).
-- [ ] **Project selection.** `flowProject` by dashboard name and by project URL (a previous job's `flowProjectUrl`, added for scenes that join clips across sessions); also with a non-English dashboard.
-- [ ] **Inline upscale refusal.** `flow_generate_video` with an upscale factor the clip does not offer: the job must stay recoverable (`flow_download_job`, `flow_upscale_video`).
+- [ ] **Language-independent UI** (low priority: the account's Flow UI is kept in English). Text selectors such as "Start generation", "Add to prompt", "Upload media" and "Done" assume English.
 
 ## Next
 
