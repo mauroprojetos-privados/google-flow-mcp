@@ -13,6 +13,8 @@ test("MCP server exposes the intended Flow tools", async (context) => {
     Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
   );
   environment.FLOW_MCP_DATA_DIR = temporary;
+  // Any existing executable makes the browser check deterministic on machines without Chromium.
+  environment.FLOW_MCP_BROWSER_EXECUTABLE = process.execPath;
 
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -37,9 +39,11 @@ test("MCP server exposes the intended Flow tools", async (context) => {
       "flow_create_scene",
       "flow_discover_ui",
       "flow_download_job",
+      "flow_download_scene",
       "flow_generate_image",
       "flow_generate_video",
       "flow_grid_architect",
+      "flow_health",
       "flow_help",
       "flow_inspect_account",
       "flow_job_status",
@@ -58,6 +62,10 @@ test("MCP server exposes the intended Flow tools", async (context) => {
   assert.match((accounts.content[0] as { type: "text"; text: string }).text, /"accounts": \[\]/);
   assert.match((accounts.content[0] as { type: "text"; text: string }).text, /"connectionRequired": true/);
   assert.match((accounts.content[0] as { type: "text"; text: string }).text, /No verified default account exists/);
+  const health = await client.callTool({ name: "flow_health", arguments: { live: false } });
+  const healthReport = JSON.parse((health.content[0] as { type: "text"; text: string }).text) as { status: string; nextAction: string };
+  assert.equal(healthReport.status, "no_account");
+  assert.match(healthReport.nextAction, /flow_begin_account_connection/);
   const help = await client.callTool({ name: "flow_help", arguments: {} });
   assert.equal(help.isError, undefined);
   assert.match((help.content[0] as { type: "text"; text: string }).text, /Create Google Flow videos and images/);

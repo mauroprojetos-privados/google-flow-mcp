@@ -1,4 +1,4 @@
-import { access, mkdir, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { APIResponse, Download, Frame, Locator, Page } from "playwright";
 import { preferredPersistentApprovalIndex } from "./approval.js";
@@ -8,6 +8,7 @@ import {
   cleanCapabilityLabel,
   creditEstimateFrom,
   normalizeCapabilityId,
+  parseCreditBalance,
   parseDurationSeconds,
   parseOutputCount,
   type CapabilityOption,
@@ -48,6 +49,8 @@ import {
   type GridArchitectResult,
   type MediaType,
   type SceneResult,
+  type FlowLiveHealth,
+  type FlowUiHealth,
   type ToolItem,
   type ToolListResult,
   type UiCapabilities,
@@ -79,6 +82,9 @@ function unique(values: string[]): string[] {
   return [...new Set(values.map((value) => value.trim()).filter(Boolean))];
 }
 
+
+/** Minimum spacing between requests for the same upscale, so Flow's upscale queue is not flooded. */
+const UPSCALE_RETRY_MS = 5 * 60 * 1_000;
 
 const TERMINAL_JOB_STATUSES: readonly string[] = ["completed", "failed", "needs_attention"];
 
@@ -310,8 +316,83 @@ export class FlowAdapter {
     });
   }
 
-  async generate(request: GenerationRequest): Promise<FlowJob> {
-    const account = await this.store.requireConnectedAccount(request.accountId);
+  /**
+   * Opens the account's saved profile and reports whether it reaches the Flow workspace (live), and
+   * optionally whether the project page still has every control the generation tools rely on
+   * (deep). Nothing is generated or submitted. The account's connection status is updated.
+   */
+  async healthCheck(accountId: string | undefined, deep: boolean): Promise<{ accountId: string; live: FlowLiveHealth; ui?: FlowUiHealth }> {
+    const account = await this.store.requireAccount(accountId);
+    return this.browsers.runExclusive(account.id, async () => {
+      const started = Date.now();
+      const page = await this.readyPage(account.id, false);
+      const access = await this.confirmAccessState(page);
+      if (access.workspaceAvailable) await this.store.markAccountConnected(account.id, false);
+      else if (access.signedIn) await this.store.markAccountAccessUnavailable(account.id, "Flow opened its public landing page instead of the generation workspace.");
+      else await this.store.markAccountNeedsReconnect(account.id, "The saved Flow session is signed out.");
+      const live: FlowLiveHealth = {
+        checkedAt: new Date().toISOString(),
+        durationMs: Date.now() - started,
+        signedIn: access.signedIn,
+        workspaceAvailable: access.workspaceAvailable,
+        pageKind: access.pageKind,
+        url: page.url(),
+      };
+      if (access.workspaceAvailable) {
+        const credits = await this.readCreditBalance(page);
+        if (credits !== null) live.creditsRemaining = credits;
+      }
+      if (!deep || !access.workspaceAvailable) return { accountId: account.id, live };
+
+      await this.openProject(page);
+      const landmarks: Record<string, boolean> = {
+        promptEditor: Boolean(await firstVisible([this.promptLocator(page)])),
+        startGeneration: Boolean(await firstVisible([page.getByRole("button", { name: /^start generation$/i })])),
+        addIngredients: Boolean(await firstVisible([page.getByRole("button", { name: /add ingredients/i })])),
+        agentToggle: Boolean(await firstVisible([page.getByRole("button", { name: /^agent$/i })])),
+        projectSidebar: Boolean(await firstVisible([page.getByRole("button", { name: /characters$/i })])),
+      };
+      let settingsGroups: string[] = [];
+      try {
+        const pane = await this.openGenerationSettings(page);
+        settingsGroups = (await this.readSettingsGroups(pane)).filter((group) => group.visible).map((group) => group.kind);
+        landmarks.generationSettings = true;
+        landmarks.modelMenu = Boolean(await firstVisible([pane.getByRole("button", { name: /model/i })]));
+      } catch {
+        landmarks.generationSettings = false;
+      } finally {
+        await this.closeGenerationSettings(page);
+      }
+      for (const kind of ["media", "ratio", "outputs"]) landmarks[`settings.${kind}`] = settingsGroups.includes(kind);
+      return {
+        accountId: account.id,
+        live,
+        ui: {
+          projectUrl: canonicalFlowProjectUrl(page.url()),
+          landmarks,
+          settingsGroups,
+          missing: Object.entries(landmarks).filter(([, present]) => !present).map(([name]) => name),
+        },
+      };
+    });
+  }
+
+  async generate(input: GenerationRequest): Promise<FlowJob> {
+    const account = await this.store.requireConnectedAccount(input.accountId);
+    let request = input;
+    let sourceJob: FlowJob | undefined;
+    if (input.startFrameFromJob) {
+      sourceJob = await this.store.getJob(input.startFrameFromJob);
+      if (sourceJob.accountId !== account.id) {
+        throw new FlowError("validation_error", `Job ${sourceJob.id} belongs to account '${sourceJob.accountId}', not '${account.id}'.`);
+      }
+      if (sourceJob.mediaType !== "video" || !sourceJob.generatedAssets?.length || !["ready", "completed", "upscaling"].includes(sourceJob.status)) {
+        throw new FlowError("validation_error", `Job ${sourceJob.id} is not a finished video job, so it has no last frame to continue from.`);
+      }
+      // Continue in the same project so both clips can later form one scene.
+      const flowProject = input.flowProject ?? sourceJob.flowProjectUrl;
+      request = { ...input, videoMode: "frames", ...(flowProject ? { flowProject } : {}) };
+    }
     return this.browsers.runExclusive(account.id, async () => {
       const job = await this.store.createJob({ ...request, accountId: account.id });
       let page: Page | undefined;
@@ -319,13 +400,21 @@ export class FlowAdapter {
         page = await this.readyPage(account.id, true);
         await this.store.updateJob(job, "configuring", { flowProjectUrl: page.url() });
         await this.openProject(page, request.flowProject);
+        if (sourceJob) {
+          const lastFrame = await this.extractLastFrame(page, sourceJob);
+          request = { ...request, startFrame: lastFrame };
+          await this.store.updateJob(job, "configuring", { startFrameFile: lastFrame });
+        }
+        const creditsBefore = await this.readCreditBalance(page);
+        if (creditsBefore !== null) await this.store.updateJob(job, "configuring", { creditsBefore });
         const { creditEstimate } = await this.configureGeneration(page, request);
         await this.store.updateJob(job, "configuring", {
           creditConfirmationMode: "direct_generation",
           flowProjectUrl: page.url(),
           ...(creditEstimate ? { creditEstimate } : {}),
         });
-        await this.attachReferences(page, request.referenceFiles);
+        if (request.videoMode === "frames") await this.attachFrames(page, request.startFrame, request.endFrame);
+        else await this.attachReferences(page, request.referenceFiles, request.ingredients ?? []);
         await this.fillPrompt(page, request.prompt);
 
         const baselineSnapshots = await this.stableMediaBaseline(page, request.mediaType);
@@ -350,7 +439,7 @@ export class FlowAdapter {
           baselineFailureSignals,
         );
         if (!generated) return job;
-        await this.store.updateJob(job, "ready", { generatedAssets: identitiesFor(generated) });
+        await this.store.updateJob(job, "ready", { generatedAssets: identitiesFor(await this.withVideoIds(page, job.mediaType, generated)) });
         return await this.finalizeReadyJob(page, job, Math.min(request.timeoutSeconds, 20));
       } catch (error) {
         await this.recordJobError(job, page, error);
@@ -404,20 +493,15 @@ export class FlowAdapter {
       if (job.generatedAssets?.length && (job.status === "ready" || interruptedFinalize)) {
         return await this.finalizeReadyJob(page, job, timeoutSeconds);
       }
-      if (job.upscaleSubmitted && job.upscaleBaselineMediaKeys?.length) {
-        const upscaled = await this.waitForNewMedia(page, "video", job.upscaleBaselineMediaKeys, 1, timeoutSeconds, job.upscaleBaselineFailureSignals);
-        if (upscaled) {
-          await this.store.updateJob(job, "ready", { generatedAssets: identitiesFor(upscaled) });
-          return await this.finalizeReadyJob(page, job, timeoutSeconds);
-        }
-        return job;
+      if (job.upscaleSubmitted && job.chosenUpscale) {
+        return await this.refreshUpscale(page, job, timeoutSeconds);
       }
       if (!job.baselineMediaKeys) {
         throw new FlowError("job_asset_identity_missing", "This job predates exact asset tracking and cannot be refreshed safely. Generate it again with the current MCP version.");
       }
       const generated = await this.waitForNewMedia(page, job.mediaType, job.baselineMediaKeys, job.outputs, timeoutSeconds, job.baselineFailureSignals);
       if (generated && ["processing", "submitted"].includes(job.status)) {
-        await this.store.updateJob(job, "ready", { generatedAssets: identitiesFor(generated) });
+        await this.store.updateJob(job, "ready", { generatedAssets: identitiesFor(await this.withVideoIds(page, job.mediaType, generated)) });
         return await this.finalizeReadyJob(page, job, timeoutSeconds);
       }
       return job;
@@ -436,7 +520,12 @@ export class FlowAdapter {
       setPage(page);
       // The job only moves to "upscaling" once an offered option was chosen, so a refused
       // factor leaves a completed job usable.
+      const upscaleCreditsBefore = await this.readCreditBalance(page);
       const ready = await this.upscaleLatest(page, job, factor, timeoutSeconds);
+      if (job.status === "completed" && upscaleCreditsBefore !== null) {
+        const after = await this.readCreditBalance(page);
+        if (after !== null) await this.store.updateJob(job, job.status, { upscaleCreditsSpent: Math.max(0, upscaleCreditsBefore - after) });
+      }
       if (ready && job.status !== "completed") await this.store.updateJob(job, "ready");
       return job;
     });
@@ -470,7 +559,11 @@ export class FlowAdapter {
         await this.store.updateJob(job, job.status, { upscaleError: error.message, upscale: "none" });
         upscaled = true;
       }
-      if (!upscaled || job.status === "completed") return job;
+      if (!upscaled) return job;
+      if (job.status === "completed") {
+        await this.recordCreditsSpent(page, job);
+        return job;
+      }
     }
     if (job.downloadRequested) {
       await this.store.updateJob(job, "downloading");
@@ -478,6 +571,7 @@ export class FlowAdapter {
     } else {
       await this.store.updateJob(job, "completed");
     }
+    await this.recordCreditsSpent(page, job);
     return job;
   }
 
@@ -809,6 +903,20 @@ export class FlowAdapter {
     try {
       const media = request.mediaType;
       await this.selectMediaType(page, pane, media);
+      if (media === "video") {
+        // The mode persists in the project, so a request without frames always resets it to
+        // Ingredients rather than inheriting Frames from an earlier job.
+        const icon = request.videoMode === "frames" ? "crop_free" : "chrome_extension";
+        const group = (await this.readSettingsGroups(pane)).find((candidate) => candidate.visible && candidate.kind === "videoMode");
+        const radio = group?.radios.find((candidate) => candidate.icon === icon);
+        if ((!group || !radio) && request.videoMode) {
+          throw new FlowError("unsupported_option", `Flow does not offer the '${request.videoMode}' video mode here. Nothing was submitted.`);
+        }
+        if (group && radio) {
+          await this.chooseSetting(pane, group, radio.label);
+          await page.waitForTimeout(400);
+        }
+      }
 
       if (request.model && request.model !== "ui-default") {
         const requestedId = normalizeCapabilityId(request.model);
@@ -858,6 +966,9 @@ export class FlowAdapter {
       if (media === "video" && request.durationSeconds) {
         await requireGroupChoice("duration", `${request.durationSeconds}s`, "duration");
       }
+      if (media === "video" && request.resolution) {
+        await requireGroupChoice("resolution", request.resolution, "resolution");
+      }
       await requireGroupChoice("outputs", `x${request.outputs}`, "output count");
       return { creditEstimate: creditEstimateFrom(await pane.innerText().catch(() => "")) };
     } finally {
@@ -866,54 +977,236 @@ export class FlowAdapter {
   }
 
   /**
-   * The prompt's "+" (Add ingredients) opens Flow's asset picker. "Upload media" adds the file to
-   * the project's assets; the new asset must then be selected and confirmed with "Add to prompt",
-   * which turns it into an ingredient chip in the prompt box.
+   * Flow's asset picker (opened by the prompt's "+" and by the Frames Start/End slots) lists the
+   * project's media, characters and uploads. A local file is added with Upload media; an existing
+   * asset is found with the picker's search. Either is then confirmed with "Add to prompt".
    */
-  private async attachReferences(page: Page, files: string[]): Promise<void> {
-    if (!files.length) return;
-    for (const file of files) await access(file);
-    const chips = page.locator("flow-base-prompt-box flow-ingredient-chip");
-    for (const file of files) {
-      const chipsBefore = await chips.count();
-      const add = await firstVisible([
-        page.getByRole("button", { name: /add ingredients/i }).last(),
-        page.locator("flow-base-prompt-box button").filter({ has: page.locator(ICON, { hasText: /^add$/ }) }).first(),
-      ]);
-      if (!add) throw new FlowError("ui_changed", "Reference files were supplied, but Flow's add-ingredients control could not be found. Nothing was submitted.");
-      await add.click();
-      const pane = page.locator(".cdk-overlay-pane").filter({ has: page.getByRole("listbox") }).last();
+  private async pickAsset(page: Page, opener: Locator, source: { file: string } | { name: string }, purpose: string): Promise<void> {
+    await this.dismissOverlays(page);
+    if (!(await opener.isVisible().catch(() => false))) {
+      throw new FlowError("ui_changed", `Flow's control for ${purpose} could not be found. Nothing was submitted.`);
+    }
+    await opener.click();
+    const pane = page.locator(".cdk-overlay-pane").filter({ has: page.getByRole("listbox") }).last();
+    await pane.waitFor({ state: "visible", timeout: 8_000 }).catch(() => undefined);
+    if (!(await pane.isVisible().catch(() => false))) {
+      await this.dismissOverlays(page);
+      throw new FlowError("ui_changed", `Flow's asset picker did not open for ${purpose}. Nothing was submitted.`);
+    }
+    let option: Locator;
+    if ("file" in source) {
+      await access(source.file);
       const upload = pane.locator("button").filter({ has: page.locator(ICON, { hasText: /^upload$/ }) }).first();
-      await upload.waitFor({ state: "visible", timeout: 8_000 }).catch(() => undefined);
       if (!(await upload.isVisible().catch(() => false))) {
         await this.dismissOverlays(page);
         throw new FlowError("ui_changed", "Flow's asset picker did not offer Upload media. Nothing was submitted.");
       }
       // Uploaded assets are listed by file name, newest first.
-      const stem = path.basename(file, path.extname(file)).slice(0, 12);
+      const stem = path.basename(source.file, path.extname(source.file)).slice(0, 12);
       const matching = pane.getByRole("option").filter({ hasText: stem });
       const matchesBefore = await matching.count();
       const chooser = page.waitForEvent("filechooser", { timeout: 10_000 });
       await upload.click();
-      await (await chooser).setFiles(file);
+      await (await chooser).setFiles(source.file);
       const deadline = Date.now() + 90_000;
       while (Date.now() < deadline && await matching.count() <= matchesBefore) await page.waitForTimeout(500);
       if (await matching.count() <= matchesBefore) {
         await this.dismissOverlays(page);
-        throw new FlowError("ui_changed", `Flow did not list the uploaded '${path.basename(file)}' in its asset picker. Nothing was submitted.`);
+        throw new FlowError("ui_changed", `Flow did not list the uploaded '${path.basename(source.file)}' in its asset picker. Nothing was submitted.`);
       }
-      await matching.first().click();
-      const confirm = pane.locator("button").filter({ hasText: /add to prompt/i }).first();
-      await confirm.waitFor({ state: "visible", timeout: 10_000 }).catch(() => undefined);
+      option = matching.first();
+      // The upload is listed immediately but only becomes selectable once its thumbnail loads.
+      const readyBy = Date.now() + 120_000;
+      while (Date.now() < readyBy) {
+        const ready = await option.evaluate((element) => {
+          const image = element.querySelector("img");
+          return Boolean(image && image.complete && image.naturalWidth > 0) && !/\b\d{1,3}\s*%/.test(element.textContent ?? "");
+        }).catch(() => false);
+        if (ready) break;
+        await page.waitForTimeout(1_000);
+      }
+      await page.waitForTimeout(1_000);
+    } else {
+      const search = pane.getByRole("textbox", { name: /search/i }).or(pane.locator('input[aria-label*="Search" i]')).first();
+      if (await search.isVisible().catch(() => false)) {
+        await search.fill(source.name);
+        await page.waitForTimeout(1_200);
+      }
+      const options = pane.getByRole("option");
+      const labels = await options.evaluateAll((elements) => elements.map((element) =>
+        ((element as HTMLElement).innerText || element.textContent || "").replace(/\s+/g, " ").trim()));
+      const wanted = source.name.trim().toLowerCase();
+      // Options read "<name> <type>" (e.g. "Barista Lia Character"); the type may be glued on.
+      const assetType = /^\s*(?:character|image|video|avatar|voice|upload|reference|personagem|imagem|v[ií]deo)?\s*$/i;
+      const index = labels.findIndex((label) => {
+        const lower = label.toLowerCase();
+        return lower === wanted || (lower.startsWith(wanted) && assetType.test(label.slice(wanted.length)));
+      });
+      if (index < 0) {
+        await this.dismissOverlays(page);
+        throw new FlowError(
+          "unsupported_option",
+          `No project asset named '${source.name}' was found for ${purpose}. Nothing was submitted.`,
+          labels.length ? [`Matching assets: ${labels.slice(0, 10).join("; ")}`] : ["Use flow_list_characters or the exact media name shown in Flow."],
+        );
+      }
+      option = options.nth(index);
+    }
+    await option.click();
+    // Media needs "Add to prompt"; characters are added by the click itself and close the picker.
+    const confirm = pane.locator("button").filter({ hasText: /add to prompt/i }).first();
+    const confirmBy = Date.now() + 10_000;
+    while (Date.now() < confirmBy && await pane.isVisible().catch(() => false) && !(await confirm.isVisible().catch(() => false))) {
+      await page.waitForTimeout(300);
+    }
+    if (await confirm.isVisible().catch(() => false)) {
       const readyBy = Date.now() + 60_000;
-      while (Date.now() < readyBy && !(await confirm.isEnabled().catch(() => false))) await page.waitForTimeout(500);
-      await confirm.click();
-      const attachedBy = Date.now() + 20_000;
-      while (Date.now() < attachedBy && await chips.count() <= chipsBefore) await page.waitForTimeout(500);
-      await this.dismissOverlays(page);
-      if (await chips.count() <= chipsBefore) {
-        throw new FlowError("ui_changed", `Flow did not show '${path.basename(file)}' as an ingredient after Add to prompt. Nothing was submitted.`);
+      while (Date.now() < readyBy && await confirm.isVisible().catch(() => false) && !(await confirm.isEnabled().catch(() => false))) {
+        await page.waitForTimeout(500);
       }
+      // The picker may already be closing (direct add); callers verify the result in the prompt.
+      await confirm.click({ timeout: 5_000 }).catch(() => undefined);
+    }
+    await page.waitForTimeout(800);
+    await this.dismissOverlays(page);
+  }
+
+  private addIngredientsButton(page: Page): Locator {
+    return page.getByRole("button", { name: /add ingredients/i }).last()
+      .or(page.locator("flow-base-prompt-box button").filter({ has: page.locator(ICON, { hasText: /^add$/ }) }).first());
+  }
+
+  /** Adds local files and named project assets (characters, media) as prompt ingredients. */
+  private async attachReferences(page: Page, files: string[], names: string[] = []): Promise<void> {
+    const chips = page.locator("flow-base-prompt-box flow-ingredient-chip");
+    const sources = [...files.map((file) => ({ file })), ...names.map((name) => ({ name }))];
+    for (const source of sources) {
+      const before = await chips.count();
+      await this.pickAsset(page, this.addIngredientsButton(page).first(), source, "an ingredient");
+      const attachedBy = Date.now() + 20_000;
+      while (Date.now() < attachedBy && await chips.count() <= before) await page.waitForTimeout(500);
+      if (await chips.count() <= before) {
+        const label = "file" in source ? path.basename(source.file) : source.name;
+        throw new FlowError("ui_changed", `Flow did not show '${label}' as an ingredient after Add to prompt. Nothing was submitted.`);
+      }
+    }
+  }
+
+  /**
+   * Saves the last frame of a tracked video job as a PNG. The browser decodes Flow's own video URL
+   * (same origin, so the canvas stays readable), which needs no local ffmpeg.
+   */
+  private async extractLastFrame(page: Page, job: FlowJob): Promise<string> {
+    // The playable URL redirects to googlevideo.com, which a canvas may not read, so the frame is
+    // decoded from the clip's bytes: the job's downloaded file, or the video fetched by the MCP.
+    let bytes: Buffer | undefined;
+    const local = job.downloadedFiles?.find((file) => /\.(?:mp4|webm|mov)$/i.test(file));
+    if (local) bytes = await readFile(local).catch(() => undefined);
+    if (!bytes) {
+      const [snapshot] = await this.trackedSnapshots(page, job);
+      const source = await this.tileVideoSource(page, this.mediaLocator(page, "video").nth(snapshot!.index));
+      if (!source) throw new FlowError("ui_changed", `Flow did not expose a playable video for job ${job.id}.`);
+      const response = await page.context().request.get(source, { timeout: 120_000 });
+      if (!response.ok()) throw new FlowError("download_failed", `Could not fetch job ${job.id}'s video (HTTP ${response.status()}).`);
+      bytes = await response.body();
+      await response.dispose();
+    }
+    const dataUrl = await page.evaluate(async (base64) => {
+      const binary = atob(base64);
+      const array = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index += 1) array[index] = binary.charCodeAt(index);
+      const url = URL.createObjectURL(new Blob([array], { type: "video/mp4" }));
+      try {
+        const video = document.createElement("video");
+        video.muted = true;
+        video.preload = "auto";
+        video.src = url;
+        await new Promise<void>((resolve, reject) => {
+          video.onloadedmetadata = () => resolve();
+          video.onerror = () => reject(new Error("video failed to load"));
+        });
+        // The very last timestamp often has no decodable frame; step back slightly.
+        video.currentTime = Math.max(0, video.duration - 0.05);
+        await new Promise<void>((resolve, reject) => {
+          video.onseeked = () => resolve();
+          video.onerror = () => reject(new Error("video failed to seek"));
+        });
+        const canvas = document.createElement("canvas");
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        canvas.getContext("2d")!.drawImage(video, 0, 0);
+        return canvas.toDataURL("image/png");
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }, bytes.toString("base64"));
+    const directory = path.join(this.store.dataDir, "frames");
+    await mkdir(directory, { recursive: true });
+    const file = path.join(directory, `last-frame-${job.id.slice(0, 8)}-${Date.now().toString(36)}.png`);
+    await writeFile(file, Buffer.from(dataUrl.replace(/^data:image\/png;base64,/, ""), "base64"));
+    return file;
+  }
+
+  /** Fills the Frames mode Start/End slots from a local file (absolute path) or a project asset name. */
+  private async attachFrames(page: Page, startFrame?: string, endFrame?: string): Promise<void> {
+    for (const [slot, value] of [["Start", startFrame], ["End", endFrame]] as const) {
+      if (!value) continue;
+      const slotButton = page.locator("flow-base-prompt-box button").filter({ hasText: new RegExp(`^\\s*${slot}\\s*$`) }).first();
+      const imagesBefore = await page.locator("flow-base-prompt-box img").count();
+      await this.pickAsset(page, slotButton, path.isAbsolute(value) ? { file: value } : { name: value }, `the ${slot.toLowerCase()} frame`);
+      const filledBy = Date.now() + 20_000;
+      while (Date.now() < filledBy && await page.locator("flow-base-prompt-box img").count() <= imagesBefore) await page.waitForTimeout(500);
+      if (await page.locator("flow-base-prompt-box img").count() <= imagesBefore) {
+        throw new FlowError("ui_changed", `Flow did not show the ${slot.toLowerCase()} frame after Add to prompt. Nothing was submitted.`);
+      }
+    }
+  }
+
+  /** Returns to the project (where the account menu lives) and measures the credits used since `before`. */
+  private async creditsSpentSince(page: Page, projectUrl: string, before: number | null): Promise<number | undefined> {
+    if (before === null) return undefined;
+    await page.goto(projectUrl, { waitUntil: "domcontentloaded" }).catch(() => undefined);
+    await this.waitForPrompt(page, 20_000);
+    const after = await this.readCreditBalance(page);
+    return after === null ? undefined : Math.max(0, before - after);
+  }
+
+  /** Records the balance after a finished job and the difference from the balance before submit. */
+  private async recordCreditsSpent(page: Page, job: FlowJob): Promise<void> {
+    if (job.creditsBefore === undefined || job.creditsAfter !== undefined) return;
+    const creditsAfter = await this.readCreditBalance(page);
+    if (creditsAfter === null) return;
+    await this.store.updateJob(job, job.status, { creditsAfter, creditsSpent: Math.max(0, job.creditsBefore - creditsAfter) });
+  }
+
+  /** The Google account panel has no backdrop: close it and confirm it is gone before continuing. */
+  private async closeAccountPanel(page: Page, toggle?: Locator): Promise<void> {
+    const panel = page.getByText(/google flow credits|cr[eé]ditos do google flow/i).first();
+    for (let attempt = 0; attempt < 4 && await panel.isVisible().catch(() => false); attempt += 1) {
+      if (attempt === 0) await page.keyboard.press("Escape").catch(() => undefined);
+      else if (attempt === 1) await page.getByRole("button", { name: /^close$/i }).last().click({ timeout: 2_000 }).catch(() => undefined);
+      else if (toggle) await toggle.click({ timeout: 2_000 }).catch(() => undefined);
+      else await page.mouse.click(5, 5).catch(() => undefined);
+      await page.waitForTimeout(400);
+    }
+    await this.dismissOverlays(page);
+  }
+
+  /** The account's remaining Flow credits, read from the account menu (null when not shown). */
+  private async readCreditBalance(page: Page): Promise<number | null> {
+    try {
+      await this.dismissOverlays(page);
+      const account = await firstVisible([page.getByRole("button", { name: /account details/i })]);
+      if (!account) return null;
+      await account.click();
+      const dialog = page.locator('[role="dialog"], .cdk-overlay-pane').filter({ hasText: /credits?/i }).last();
+      await dialog.waitFor({ state: "visible", timeout: 5_000 }).catch(() => undefined);
+      const text = await dialog.innerText().catch(() => "");
+      await this.closeAccountPanel(page, account);
+      return parseCreditBalance(text) ?? null;
+    } catch {
+      await this.closeAccountPanel(page);
+      return null;
     }
   }
 
@@ -1096,7 +1389,14 @@ export class FlowAdapter {
     const failureFloor = failureBaseline ?? await this.failureSignals(page);
     while (Date.now() < deadline && !cancel?.cancelled) {
       if (await this.failureSignals(page) > failureFloor) {
-        throw new FlowError("generation_failed", "Flow reported that the generation failed or requires attention.");
+        const reason = await this.failedTileMessage(page);
+        throw new FlowError(
+          "generation_failed",
+          `Flow reported that the generation failed${reason ? `: "${reason}"` : " or requires attention."}`,
+          /demand|try again later|refund/i.test(reason)
+            ? ["This is a temporary Flow capacity problem; Flow refunds the credits. Wait a few minutes and submit the request again."]
+            : ["Report Flow's message to the user; change the prompt or settings if Flow rejected them."],
+        );
       }
       const media = this.mediaLocator(page, type);
       await media.evaluateAll((elements) => {
@@ -1119,6 +1419,17 @@ export class FlowAdapter {
       await page.waitForTimeout(2_000);
     }
     return null;
+  }
+
+  /** The text Flow shows on the newest failed tile, e.g. "Flow is experiencing high demand…". */
+  private async failedTileMessage(page: Page): Promise<string> {
+    return page.locator("flow-grid-tile-container").evaluateAll((tiles) => {
+      for (const tile of tiles) {
+        const text = ((tile as HTMLElement).innerText || "").replace(/\s+/g, " ").trim();
+        if (/failed|falh|error/i.test(text)) return text.replace(/^warning\s*/i, "").slice(0, 300);
+      }
+      return "";
+    }).catch(() => "");
   }
 
   private async failureSignals(page: Page): Promise<number> {
@@ -1266,6 +1577,7 @@ export class FlowAdapter {
       throw error;
     }
     const failureBaseline = await this.failureSignals(page);
+    delete job.upscaleError;
     await this.store.updateJob(job, "upscaling", {
       upscale: requested,
       upscaleBaselineFailureSignals: failureBaseline,
@@ -1297,23 +1609,127 @@ export class FlowAdapter {
     if (mediaResult.kind === "media_error") throw mediaResult.error;
     const generated = mediaResult.generated;
     if (!generated) {
-      await this.store.updateJob(job, "processing");
+      // Flow upscales on its servers ("Upscaling your video…") and delivers the file as a browser
+      // download when done; flow_job_status asks for it again later (see refreshUpscale).
+      await this.store.updateJob(job, "upscaling", { upscaleRequestedAt: new Date().toISOString() });
       return false;
     }
-    await this.store.updateJob(job, "ready", { generatedAssets: identitiesFor(generated) });
+    await this.store.updateJob(job, "ready", { generatedAssets: identitiesFor(await this.withVideoIds(page, job.mediaType, generated)) });
     return true;
+  }
+
+  /**
+   * A submitted upscale finishes on Flow's servers and is delivered as a browser download, which is
+   * lost if the page closed first. Asking for the same option again downloads the finished file; to
+   * avoid queueing duplicate upscales, it is re-requested at most every UPSCALE_RETRY_MS.
+   */
+  private async refreshUpscale(page: Page, job: FlowJob, waitSeconds: number): Promise<FlowJob> {
+    const requestedAt = Date.parse(job.upscaleRequestedAt ?? job.updatedAt);
+    if (Date.now() - requestedAt < UPSCALE_RETRY_MS) return job;
+    const [snapshot] = await this.trackedSnapshots(page, job);
+    const tile = this.mediaLocator(page, "video").nth(snapshot!.index);
+    await this.readVideoDownloadOptions(page, tile);
+    const choice = await this.findVisibleMenuOption(page, job.chosenUpscale!);
+    if (!choice) {
+      await this.dismissOverlays(page);
+      throw new FlowError("ui_changed", `Flow no longer offers '${job.chosenUpscale}' for this video.`);
+    }
+    const download = page.waitForEvent("download", { timeout: Math.max(15, waitSeconds) * 1_000 }).catch(() => null);
+    await choice.click();
+    await this.store.updateJob(job, "upscaling", { upscaleRequestedAt: new Date().toISOString() });
+    const file = await download;
+    await this.dismissOverlays(page);
+    if (!file) return job;
+    await this.saveCapturedDownload(job, file, job.chosenUpscale!);
+    await this.recordCreditsSpent(page, job);
+    return job;
+  }
+
+  /**
+   * Flow's /asb/<token> media URLs are re-issued over time, so a video's durable identity is the
+   * content id its playable URL redirects to (googlevideo.com …&id=<hex>).
+   */
+  private async videoContentId(page: Page, tile: Locator): Promise<string | undefined> {
+    const source = await this.tileVideoSource(page, tile);
+    if (!source) return undefined;
+    try {
+      const response = await page.context().request.get(source, { maxRedirects: 0, timeout: 15_000 });
+      const location = response.headers()["location"] ?? "";
+      await response.dispose();
+      return new URL(location).searchParams.get("id") ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Adds each generated video's durable content id to its identity keys. */
+  private async withVideoIds(page: Page, type: MediaType, snapshots: MediaSnapshot[]): Promise<MediaSnapshot[]> {
+    if (type !== "video") return snapshots;
+    const tiles = this.mediaLocator(page, "video");
+    for (const snapshot of snapshots) {
+      const id = await this.videoContentId(page, tiles.nth(snapshot.index));
+      if (id) snapshot.keys = [...new Set([...snapshot.keys, `video-id:${id}`])];
+    }
+    return snapshots;
+  }
+
+  /** Finds a video job's tiles by content id after their URL tokens changed (Videos view only). */
+  private async resolveByVideoId(page: Page, job: FlowJob): Promise<MediaSnapshot[] | null> {
+    if (job.mediaType !== "video") return null;
+    const wanted = (job.generatedAssets ?? []).map((asset) => asset.keys.find((key) => key.startsWith("video-id:")));
+    if (!wanted.length || wanted.some((key) => !key)) return null;
+    const videos = await firstVisible([page.getByRole("button", { name: /videos$/i })]);
+    if (videos) {
+      await videos.click();
+      await page.waitForTimeout(2_000);
+    }
+    const snapshots = await this.mediaSnapshots(page, "video");
+    const tiles = this.mediaLocator(page, "video");
+    const resolved: MediaSnapshot[] = [];
+    for (const key of wanted) {
+      let match: MediaSnapshot | undefined;
+      for (const snapshot of snapshots) {
+        if (resolved.includes(snapshot)) continue;
+        if (`video-id:${await this.videoContentId(page, tiles.nth(snapshot.index))}` === key) {
+          match = snapshot;
+          break;
+        }
+      }
+      if (!match) return null;
+      match.keys = [...new Set([...match.keys, key!])];
+      resolved.push(match);
+    }
+    return resolved;
   }
 
   /** The job's tracked tiles, waiting for a freshly opened project gallery to load them. */
   private async trackedSnapshots(page: Page, job: FlowJob): Promise<MediaSnapshot[]> {
-    const deadline = Date.now() + 20_000;
+    // The gallery only renders tiles near the viewport, so an older asset may need scrolling to.
+    const deadline = Date.now() + 60_000;
+    let lastSignature = "";
+    let unchangedScrolls = 0;
     for (;;) {
+      const snapshots = await this.mediaSnapshots(page, job.mediaType);
       try {
-        return this.resolveTrackedMedia(await this.mediaSnapshots(page, job.mediaType), job);
+        return this.resolveTrackedMedia(snapshots, job);
       } catch (error) {
         if (!(error instanceof FlowError) || error.code !== "generated_asset_not_found" || Date.now() > deadline) throw error;
-        await page.waitForTimeout(1_000);
       }
+      const signature = (await page.locator("flow-grid-tile-container").evaluateAll((tiles) => tiles.map((tile) => tile.getAttribute("aria-label")).join("|")).catch(() => ""));
+      unchangedScrolls = signature === lastSignature ? unchangedScrolls + 1 : 0;
+      lastSignature = signature;
+      // Wait for the first render, then scroll down until the end of the gallery stops changing it.
+      if (unchangedScrolls >= 4) {
+        const byContent = await this.resolveByVideoId(page, job);
+        if (byContent) return byContent;
+        throw new FlowError("generated_asset_not_found", "Flow no longer exposes a unique match for this job's generated asset. Refusing to download a different gallery item.");
+      }
+      const gallery = page.locator("flow-grid-tile-container").last();
+      if (await gallery.count()) {
+        await gallery.scrollIntoViewIfNeeded().catch(() => undefined);
+        await page.mouse.wheel(0, 1_200).catch(() => undefined);
+      }
+      await page.waitForTimeout(1_000);
     }
   }
 
@@ -1445,6 +1861,9 @@ export class FlowAdapter {
     const referenceImages = request.referenceImages ?? [];
     return this.browsers.runExclusive(account.id, async () => {
       const page = await this.readyPage(account.id, true);
+      await this.openProject(page);
+      const projectUrl = canonicalFlowProjectUrl(page.url());
+      const creditsBefore = await this.readCreditBalance(page);
       await this.gotoSection(page, "newCharacter");
       const base = {
         characterName: request.name,
@@ -1580,15 +1999,18 @@ export class FlowAdapter {
       const done = await firstVisible([page.getByRole("button", { name: /^done$/i })]);
       if (done) await done.click();
       await page.waitForTimeout(2_000);
+      const screenshot = await this.captureDiagnostic(page, `character-${safeFileStem(request.name || "created")}`);
+      const creditsSpent = portraitReady ? await this.creditsSpentSince(page, projectUrl, creditsBefore) : undefined;
       return {
         ...base,
         status: portraitReady && done ? "created" : "submitted",
         characterId,
+        ...(creditsSpent !== undefined ? { creditsSpent } : {}),
         appliedSettings,
         message: portraitReady && done
           ? "The character was generated and saved in the project's Characters (credits were spent)."
           : "Flow is still rendering the character's portrait (credits were spent). Call flow_list_characters later to confirm it.",
-        screenshot: await this.captureDiagnostic(page, `character-${safeFileStem(request.name || "created")}`),
+        screenshot,
       };
     });
   }
@@ -1693,6 +2115,63 @@ export class FlowAdapter {
     });
   }
 
+  /**
+   * Downloads a Flow scene as one rendered video through its tile menu (Scenes → ⋮ → Download).
+   * Flow renders the timeline on request, so the browser waits for the download to start.
+   */
+  async downloadScene(request: { accountId?: string; sceneName: string; flowProject?: string; outputDirectory: string; fileName?: string; timeoutSeconds: number }): Promise<{ sceneName: string; projectUrl: string; downloadedFile: string; sizeBytes: number }> {
+    const account = await this.store.requireConnectedAccount(request.accountId);
+    return this.browsers.runExclusive(account.id, async () => {
+      const page = await this.readyPage(account.id, true);
+      await this.openProject(page, request.flowProject);
+      await this.gotoSection(page, "scenes");
+      const tile = page.locator("flow-grid-tile-container").filter({ has: page.locator("flow-scene-tile") })
+        .and(page.locator(`[aria-label="${request.sceneName.replace(/"/g, '\\"')}"]`)).first();
+      if (!(await tile.isVisible().catch(() => false))) {
+        const names = await page.locator("flow-grid-tile-container").filter({ has: page.locator("flow-scene-tile") })
+          .evaluateAll((tiles) => tiles.map((item) => item.getAttribute("aria-label") ?? "").filter(Boolean));
+        throw new FlowError("validation_error", `No scene named '${request.sceneName}' in this project.`, names.length ? [`Scenes: ${names.join("; ")}`] : ["Create one with flow_create_scene."]);
+      }
+      await this.openAssetMenu(page, tile);
+      const download = await firstVisible([page.getByRole("menuitem").filter({ has: page.locator(ICON, { hasText: /^download$/ }) })]);
+      if (!download) {
+        await this.dismissOverlays(page);
+        throw new FlowError("ui_changed", "The scene's menu no longer offers Download.");
+      }
+      await mkdir(request.outputDirectory, { recursive: true });
+      const captured = page.waitForEvent("download", { timeout: request.timeoutSeconds * 1_000 });
+      const itemsBefore = await visibleCount(page.getByRole("menuitem"));
+      await download.hover({ force: true });
+      await page.waitForTimeout(800);
+      if (await visibleCount(page.getByRole("menuitem")) > itemsBefore) {
+        // A resolution submenu: take the first (original) choice that is not disabled.
+        const entries = page.getByRole("menuitem");
+        let chosen = false;
+        for (let index = itemsBefore; index < await entries.count() && !chosen; index += 1) {
+          const entry = entries.nth(index);
+          if (!(await entry.isVisible().catch(() => false)) || await entry.getAttribute("aria-disabled") === "true") continue;
+          await entry.click();
+          chosen = true;
+        }
+      } else {
+        await download.click();
+      }
+      let file: Download;
+      try {
+        file = await captured;
+      } catch {
+        await this.dismissOverlays(page);
+        throw new FlowError("download_failed", `Flow did not start the scene download within ${request.timeoutSeconds} seconds.`);
+      }
+      await this.dismissOverlays(page);
+      const extension = path.extname(file.suggestedFilename()) || ".mp4";
+      const destination = path.join(request.outputDirectory, `${safeFileStem(request.fileName || request.sceneName)}-${Date.now().toString(36)}${extension}`);
+      await file.saveAs(destination);
+      const probe = await probeMedia(destination);
+      return { sceneName: request.sceneName, projectUrl: canonicalFlowProjectUrl(page.url()), downloadedFile: destination, sizeBytes: probe.sizeBytes };
+    });
+  }
+
   /** Closes Material menus; their transparent backdrop swallows Escape and blocks other clicks. */
   private async dismissOverlays(page: Page): Promise<void> {
     for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -1738,6 +2217,9 @@ export class FlowAdapter {
     const account = await this.store.requireConnectedAccount(request.accountId);
     return this.browsers.runExclusive(account.id, async () => {
       const page = await this.readyPage(account.id, true);
+      await this.openProject(page);
+      const projectUrl = canonicalFlowProjectUrl(page.url());
+      const creditsBefore = await this.readCreditBalance(page);
       await this.gotoSection(page, "gridArchitect");
       const base = {
         themePrompt: request.themePrompt,
@@ -1835,11 +2317,13 @@ export class FlowAdapter {
           }
         }
       }
+      const creditsSpent = finished ? await this.creditsSpentSince(page, projectUrl, creditsBefore) : undefined;
       return {
         ...base,
         appliedSettings,
         status: finished ? "completed" : "submitted",
         framesGenerated: frames,
+        ...(creditsSpent !== undefined ? { creditsSpent } : {}),
         ...(downloadedFile ? { downloadedFile } : {}),
         message: finished
           ? `Grid Architect finished (credits were spent): ${frames} frame image(s) are shown in the applet.`

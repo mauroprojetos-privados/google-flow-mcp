@@ -78,3 +78,10 @@ export function creditEstimateFrom(text: string): string | undefined {
   const line = text.split(/\n+/).map((part) => part.replace(/\s+/g, " ").trim()).find((part) => /\d[\d.,]*\s*(?:credits?|cr[eé]ditos?)\b/i.test(part));
   return line || undefined;
 }
+
+/** "1,009 Google Flow credits" → 1009. Thousand separators may be "," or "." depending on locale. */
+export function parseCreditBalance(text: string): number | undefined {
+  const match = text.replace(/\s+/g, " ").match(/(\d{1,3}(?:[.,\u00a0]\d{3})+|\d+)\s*(?:google\s+)?(?:flow\s+)?(?:ai\s+)?cr[eé]dit/i);
+  if (!match?.[1]) return undefined;
+  return Number.parseInt(match[1].replace(/[^\d]/g, ""), 10);
+}

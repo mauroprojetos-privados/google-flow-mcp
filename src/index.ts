@@ -1,18 +1,20 @@
 #!/usr/bin/env node
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { FLOW_ACCOUNT_GUIDANCE, FLOW_AGENT_INSTRUCTIONS, FLOW_TOOL_GUARD } from "./agent-contract.js";
-import { BrowserManager } from "./browser-manager.js";
+import { BrowserManager, findBrowserExecutable } from "./browser-manager.js";
 import { CookieBridge } from "./cookie-bridge.js";
-import { errorText } from "./errors.js";
+import { errorText, FlowError } from "./errors.js";
 import { FlowAdapter } from "./flow-adapter.js";
 import { FLOW_SECTIONS, type FlowSection } from "./navigation.js";
 import { assertExistingFiles, requireAbsoluteDirectory } from "./paths.js";
 import { FlowStore, isRecoverableAccount } from "./store.js";
 import type { FlowJob, GenerationRequest, UiCapabilities } from "./types.js";
 
+const SERVER_VERSION = "0.3.0";
 const store = new FlowStore();
 await store.initialize();
 const browsers = new BrowserManager(store);
@@ -23,7 +25,7 @@ const extensionDirectory = fileURLToPath(new URL("../extension/", import.meta.ur
 
 const server = new McpServer({
   name: "flow-mcp",
-  version: "0.3.0",
+  version: SERVER_VERSION,
   description: "Automates Google Flow through user-owned, persistent Chromium sessions and saves generated media locally.",
 }, {
   instructions: FLOW_AGENT_INSTRUCTIONS,
@@ -64,6 +66,16 @@ const timeoutSeconds = z
   .max(900)
   .default(600)
   .describe("Maximum seconds to wait for this generation or upscale. A timeout leaves a persistent job that can be polled.");
+const ingredients = z
+  .array(z.string().min(1).max(120))
+  .max(10)
+  .default([])
+  .describe("Names of existing project assets to add as ingredients, exactly as Flow shows them: characters from flow_list_characters (keeps a character consistent across clips), or image/video titles.");
+const frameSource = z
+  .string()
+  .min(1)
+  .max(1000)
+  .describe("An absolute path to a local image, or the name of an image already in the Flow project.");
 const confirmCreditSpend = z
   .literal(true)
   .describe("Must be true. Confirms the user explicitly authorized this operation to consume Google Flow/AI credits.");
@@ -112,6 +124,85 @@ server.registerTool(
       });
     } catch (error) {
       return failed(error);
+    }
+  },
+);
+
+server.registerTool(
+  "flow_health",
+  {
+    title: "Check Google Flow MCP Health",
+    description: `Call when unsure whether Flow MCP can work right now: before a batch of generations, after an error, or when the user asks if Flow is connected. Returns status (ok, needs_login, access_unavailable, no_account, browser_missing, ui_changed, error), a one-line summary and the exact nextAction. Default mode reads local state only; live=true opens the saved profile to confirm the Flow login; deep=true also checks that the project page still has every control the generation tools use. Never generates or spends credits. ${FLOW_TOOL_GUARD}`,
+    inputSchema: {
+      accountId: connectedAccountId,
+      live: z.boolean().default(true).describe("Open the saved browser profile and confirm it reaches the Flow workspace (about 10-20 s)."),
+      deep: z.boolean().default(false).describe("Also open a project and verify the generation controls (prompt, settings popover, model menu, Start generation) still exist. Implies live."),
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  async ({ accountId: acct, live, deep }) => {
+    try {
+      const accounts = await store.listAccounts();
+      const accountIdToCheck = acct ?? accounts.defaultAccountId;
+      const account = accounts.accounts.find((item) => item.id === accountIdToCheck);
+      let browserExecutable: string | undefined;
+      let browserError: string | undefined;
+      try {
+        browserExecutable = findBrowserExecutable();
+      } catch (error) {
+        browserError = errorText(error);
+      }
+      const recentJobs = await store.listJobs(24 * 60 * 60 * 1000);
+      const jobs = {
+        active: recentJobs.filter((job) => !["completed", "failed", "needs_attention"].includes(job.status))
+          .map((job) => ({ id: job.id, status: job.status, mediaType: job.mediaType, updatedAt: job.updatedAt })),
+        recentFailures: recentJobs.filter((job) => job.status === "failed" || job.status === "needs_attention").slice(0, 5)
+          .map((job) => ({ id: job.id, error: job.error, updatedAt: job.updatedAt })),
+      };
+      const base = {
+        server: { version: SERVER_VERSION, dataDir: store.dataDir, browserExecutable, ...(browserError ? { browserError } : {}) },
+        loginBridge: cookieBridge.status(),
+        accounts: accounts.accounts.map((item) => ({
+          id: item.id,
+          connectionStatus: item.connectionStatus,
+          isDefault: item.id === accounts.defaultAccountId,
+          lastConnectedAt: item.lastConnectedAt,
+          lastValidatedAt: item.lastValidatedAt,
+          lastValidationError: item.lastValidationError,
+        })),
+        jobs,
+      };
+      const report = (status: string, summary: string, nextAction: string, extra: Record<string, unknown> = {}) =>
+        ok({ status, summary, nextAction, ...extra, ...base });
+
+      if (!browserExecutable) {
+        return report("browser_missing", "No Chromium or Chrome executable was found for the managed browser.", "Tell the user to install Google Chrome or Chromium, or set FLOW_MCP_BROWSER_EXECUTABLE.");
+      }
+      if (!account) {
+        return report("no_account", "No Flow account is connected to this MCP.", "Call flow_begin_account_connection and follow its user instructions.");
+      }
+      if (!live && !deep) {
+        const usable = account.connectionStatus === "connected" || isRecoverableAccount(account);
+        return report(
+          usable ? "ok" : account.connectionStatus === "access_unavailable" ? "access_unavailable" : "needs_login",
+          usable
+            ? `Account '${account.id}' has a saved Flow session (not re-checked; use live=true to confirm).`
+            : `Account '${account.id}' has no usable Flow session (${account.connectionStatus}).`,
+          usable ? "Proceed with the requested Flow tool." : "Call flow_begin_account_connection and follow its user instructions.",
+        );
+      }
+      const checked = await flow.healthCheck(account.id, deep);
+      if (!checked.live.workspaceAvailable) {
+        return checked.live.signedIn
+          ? report("access_unavailable", `Google is signed in on '${account.id}', but Flow shows its public page instead of the workspace.`, "Tell the user this Google account has no Flow access; reconnect with an account that has it.", { live: checked.live })
+          : report("needs_login", `The saved Flow session of '${account.id}' is signed out.`, "Call flow_begin_account_connection, then ask the user to click Connect Flow in the extension.", { live: checked.live });
+      }
+      if (checked.ui?.missing.length) {
+        return report("ui_changed", `Signed in, but the Flow page is missing controls the MCP uses: ${checked.ui.missing.join(", ")}.`, "Do not retry generations; tell the user Flow's interface changed and the MCP needs an update.", { live: checked.live, ui: checked.ui });
+      }
+      return report("ok", `Account '${account.id}' is signed in to Flow${deep ? " and every generation control is present" : ""}.`, "Proceed with the requested Flow tool.", { live: checked.live, ...(checked.ui ? { ui: checked.ui } : {}) });
+    } catch (error) {
+      return ok({ status: "error", summary: errorText(error), nextAction: "Report this error to the user; do not fall back to browser automation." });
     }
   },
 );
@@ -282,6 +373,12 @@ server.registerTool(
       durationSeconds: z.number().int().min(1).max(120).optional().describe("Clip length in seconds, exactly one of durationsByMedia.video from flow_inspect_account (e.g. 4, 6, 8, 10). Omit to keep Flow's selected duration."),
       outputs: z.number().int().min(1).max(4).default(1).describe("Number of generated video outputs requested from Flow. Credits are typically charged per generation."),
       referenceFiles,
+      ingredients,
+      videoMode: z.enum(["ingredients", "frames"]).optional().describe("Flow video mode. frames animates from startFrame (and optionally to endFrame); ingredients (Flow's default) uses referenceFiles/ingredients. Set automatically to frames when startFrame or endFrame is given."),
+      startFrame: frameSource.optional().describe("First frame for videoMode=frames: an absolute image path or a project image name."),
+      endFrame: frameSource.optional().describe("Optional last frame for videoMode=frames: an absolute image path or a project image name."),
+      startFrameFromJob: z.string().uuid().optional().describe("Continue from the last frame of an earlier finished video job (same account): the MCP extracts that frame and starts this clip from it, in the same Flow project. Use to chain clips into a continuous sequence. Implies videoMode=frames; combine with endFrame if needed."),
+      resolution: z.string().max(10).optional().describe("Generation resolution exactly as flow_inspect_account lists in videoResolutions, e.g. 360p for fast drafts or 720p. Omit to keep Flow's selection."),
       upscale: upscale.default("none"),
       outputDirectory,
       fileName: z.string().max(120).optional().describe("Optional safe file stem. The job ID and downloaded extension are added automatically."),
@@ -300,6 +397,8 @@ server.registerTool(
         prompt: input.prompt,
         outputs: input.outputs,
         referenceFiles: assertExistingFiles(input.referenceFiles),
+        ...videoModeFields(input),
+        ...(input.startFrameFromJob ? { startFrameFromJob: input.startFrameFromJob } : {}),
         upscale: input.upscale,
         outputDirectory: requireAbsoluteDirectory(input.outputDirectory),
         download: input.download,
@@ -330,6 +429,7 @@ server.registerTool(
       aspectRatio: z.string().regex(/^(?:ui-default|\d+:\d+)$/).default("ui-default").describe("Exact image aspect ratio returned by flow_inspect_account, or ui-default."),
       outputs: z.number().int().min(1).max(4).default(1).describe("Number of image outputs requested."),
       referenceFiles,
+      ingredients,
       outputDirectory,
       fileName: z.string().max(120).optional().describe("Optional safe file stem. The job ID and downloaded extension are added automatically."),
       download: z.boolean().default(true).describe("Download ready outputs when true; otherwise return the Flow job without downloading."),
@@ -347,6 +447,7 @@ server.registerTool(
         prompt: input.prompt,
         outputs: input.outputs,
         referenceFiles: assertExistingFiles(input.referenceFiles),
+        ...(input.ingredients.length ? { ingredients: input.ingredients } : {}),
         upscale: "none",
         outputDirectory: requireAbsoluteDirectory(input.outputDirectory),
         download: input.download,
@@ -487,6 +588,33 @@ server.registerTool(
 );
 
 server.registerTool(
+  "flow_download_scene",
+  {
+    title: "Download a Google Flow Scene as one video",
+    description: `Downloads a scene (a timeline built with flow_create_scene or in Flow) as a single video file rendered by Flow. Does not generate media. ${FLOW_TOOL_GUARD}`,
+    inputSchema: {
+      accountId: connectedAccountId,
+      sceneName: z.string().min(1).max(200).describe("Scene name exactly as returned by flow_create_scene or shown in Flow's Scenes."),
+      flowProject: z.string().max(200).optional().describe("Project holding the scene: its dashboard name or URL (e.g. the job's flowProjectUrl). Defaults to the most recently edited project."),
+      outputDirectory,
+      fileName: z.string().max(120).optional().describe("Optional safe file stem; defaults to the scene name."),
+      timeoutSeconds: z.number().int().min(30).max(900).default(300).describe("How long to wait for Flow to render and start the download."),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  async ({ accountId: acct, sceneName, flowProject, outputDirectory: dir, fileName, timeoutSeconds: wait }) => {
+    try {
+      return ok(await flow.downloadScene({
+        ...(acct ? { accountId: acct } : {}), sceneName, ...(flowProject ? { flowProject } : {}),
+        outputDirectory: requireAbsoluteDirectory(dir), ...(fileName ? { fileName } : {}), timeoutSeconds: wait,
+      }));
+    } catch (error) {
+      return failed(error);
+    }
+  },
+);
+
+server.registerTool(
   "flow_grid_architect",
   {
     title: "Run Google Flow Grid Architect",
@@ -574,6 +702,42 @@ process.once("SIGTERM", () => void shutdown());
 // outlive its MCP client, holding the bridge port, the managed Chromium, and the session file.
 process.stdin.once("end", () => void shutdown());
 process.stdin.once("close", () => void shutdown());
+
+function videoModeFields(input: {
+  referenceFiles: string[];
+  ingredients: string[];
+  videoMode?: "ingredients" | "frames" | undefined;
+  startFrame?: string | undefined;
+  endFrame?: string | undefined;
+  startFrameFromJob?: string | undefined;
+  resolution?: string | undefined;
+}): Pick<GenerationRequest, "ingredients" | "videoMode" | "startFrame" | "endFrame" | "resolution"> {
+  if (input.startFrameFromJob && input.startFrame) {
+    throw new FlowError("validation_error", "Use either startFrame or startFrameFromJob, not both.");
+  }
+  const framesRequested = Boolean(input.startFrame || input.endFrame || input.startFrameFromJob);
+  const videoMode = input.videoMode ?? (framesRequested ? "frames" : undefined);
+  if (videoMode === "frames") {
+    if (!input.startFrame && !input.endFrame && !input.startFrameFromJob) {
+      throw new FlowError("validation_error", "videoMode=frames needs startFrame or startFrameFromJob (and optionally endFrame).");
+    }
+    if (input.referenceFiles.length || input.ingredients.length) {
+      throw new FlowError("unsupported_option", "Flow's Frames mode has no ingredients: use startFrame/endFrame, or videoMode=ingredients with referenceFiles/ingredients.");
+    }
+  } else if (framesRequested) {
+    throw new FlowError("unsupported_option", "startFrame and endFrame need videoMode=frames.");
+  }
+  for (const frame of [input.startFrame, input.endFrame]) {
+    if (frame && path.isAbsolute(frame)) assertExistingFiles([frame]);
+  }
+  return {
+    ...(input.ingredients.length ? { ingredients: input.ingredients } : {}),
+    ...(videoMode ? { videoMode } : {}),
+    ...(input.startFrame ? { startFrame: input.startFrame } : {}),
+    ...(input.endFrame ? { endFrame: input.endFrame } : {}),
+    ...(input.resolution ? { resolution: input.resolution } : {}),
+  };
+}
 
 const transport = new StdioServerTransport();
 transport.onclose = () => void shutdown();

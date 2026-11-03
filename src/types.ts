@@ -95,6 +95,8 @@ export interface FlowJob {
   upscaleSubmitted?: boolean;
   upscaleBaselineMediaKeys?: string[];
   upscaleBaselineFailureSignals?: number;
+  /** When the upscale was last requested; Flow delivers it as a download once its server finishes. */
+  upscaleRequestedAt?: string;
   /** Why a requested upscale was not applied; the original clip was delivered instead. */
   upscaleError?: string;
   outputDirectory: string;
@@ -108,6 +110,14 @@ export interface FlowJob {
   creditConfirmationMode?: "auto_approve" | "direct_generation";
   /** The cost line Flow showed in the settings popover before submission. */
   creditEstimate?: string;
+  /** Account credit balance read before submission and after completion (other activity on the account also counts). */
+  creditsBefore?: number;
+  creditsAfter?: number;
+  creditsSpent?: number;
+  /** Credits measured around a separate flow_upscale_video call. */
+  upscaleCreditsSpent?: number;
+  /** The PNG extracted from startFrameFromJob and uploaded as this clip's first frame. */
+  startFrameFile?: string;
   baselineMediaCount?: number;
   baselineMediaKeys?: string[];
   /** Failure messages already on the page before submit; only new ones fail the job. */
@@ -127,6 +137,17 @@ export interface GenerationRequest {
   durationSeconds?: number;
   outputs: number;
   referenceFiles: string[];
+  /** Names of project assets (characters, images, videos) to add as ingredients. */
+  ingredients?: string[];
+  /** Video only: "frames" (Start/End frame) or "ingredients" (references). */
+  videoMode?: "frames" | "ingredients";
+  /** Video frames: an absolute image path or a project asset name. */
+  startFrame?: string;
+  endFrame?: string;
+  /** Start from the last frame of this earlier video job (continuity between clips). */
+  startFrameFromJob?: string;
+  /** Video resolution offered by the popover, e.g. 360p or 720p. */
+  resolution?: string;
   upscale: UpscaleFactor;
   outputDirectory: string;
   fileName?: string;
@@ -183,6 +204,7 @@ export interface CharacterResult {
    */
   status: "created" | "submitted" | "ui_discovered";
   characterId?: string | undefined;
+  creditsSpent?: number | undefined;
   characterName?: string | undefined;
   description: string;
   referenceImagesCount: number;
@@ -238,6 +260,7 @@ export interface GridArchitectResult {
   /** completed = the applet finished its run; submitted = still generating when the wait ended. */
   status: "completed" | "submitted" | "ui_discovered";
   framesGenerated?: number | undefined;
+  creditsSpent?: number | undefined;
   downloadedFile?: string | undefined;
   themePrompt: string;
   engine?: string | undefined;
@@ -304,3 +327,22 @@ export interface UiDiscoveryResult {
   screenshot?: string | undefined;
 }
 
+
+export interface FlowLiveHealth {
+  checkedAt: string;
+  durationMs: number;
+  signedIn: boolean;
+  workspaceAvailable: boolean;
+  pageKind: "workspace" | "signed_out" | "landing_or_unavailable";
+  url: string;
+  /** Remaining Flow credits shown in the account menu, when available. */
+  creditsRemaining?: number;
+}
+
+export interface FlowUiHealth {
+  projectUrl: string;
+  /** Every control the generation tools depend on, and whether the current Flow UI still has it. */
+  landmarks: Record<string, boolean>;
+  settingsGroups: string[];
+  missing: string[];
+}

@@ -6,6 +6,12 @@ All notable changes to Google Flow MCP are documented here.
 
 ### Added
 
+- `flow_health`: one call tells an agent whether the MCP can work (`ok`, `needs_login`, `access_unavailable`, `no_account`, `browser_missing`, `ui_changed`, `error`) and the exact next action; `live` confirms the saved login and reads the credit balance, `deep` verifies every control the generation tools use
+- `ingredients` on video and image generation: project characters and media by name (consistent characters across clips)
+- Video `videoMode: "frames"` with `startFrame`/`endFrame` (local image or project image name) and `resolution` (e.g. 360p drafts)
+- `flow_download_scene`: a scene rendered by Flow as one MP4
+- `startFrameFromJob` on video generation: continue exactly from the last frame of an earlier clip (extracted in the browser, no local ffmpeg), in the same project
+- Measured credit use: `creditsBefore`/`creditsAfter`/`creditsSpent` on jobs, `upscaleCreditsSpent`, and `creditsSpent` on Grid Architect and character results
 - `flow_create_character`, `flow_list_characters`, `flow_create_scene`, `flow_grid_architect`, `flow_list_tools` and `flow_discover_ui`
 - Cross-process file locks around managed-browser launch and `accounts.json` writes, so several MCP processes sharing one data directory cannot launch two browsers on one profile or overwrite each other's account changes
 
@@ -28,6 +34,10 @@ All notable changes to Google Flow MCP are documented here.
 
 ### Fixed
 
+- Videos keep a durable identity: Flow re-issues its `/asb/` media tokens over time, so finished video jobs also record the content id their playable URL redirects to (`video-id`), and older clips are found again by it (Videos view) instead of failing with `generated_asset_not_found`
+- A Flow generation failure reports Flow's own message (e.g. "experiencing high demand… you will be refunded") with whether to retry later
+- The account panel opened to read credits is always closed (it has no backdrop and could block the next click); a video request without frames resets Flow's video mode to Ingredients instead of inheriting Frames
+- Upscales are tracked as Flow's asynchronous server jobs: a job whose upscaled file has not arrived stays `upscaling` (instead of `processing` waiting for a new tile), and `flow_job_status` asks Flow for the finished file again at most every 5 minutes
 - The saved login persists like a normal browser profile: a single signed-out reading is retried on a fresh load, and an account that has connected before keeps the default and is re-verified on its next use (`sessionRecheckPending` in `flow_list_accounts`) instead of demanding a new extension connection; only a confirmed signed-out session returns `login_required`
 - Reference files are attached through Flow's asset picker (Upload media → select the upload → Add to prompt) and confirmed as ingredient chips; `flow_create_character` builds the character from one uploaded photo and stores the description as Character info; `flow_grid_architect` attaches global references
 - A gallery tile still rendering (progress percentage) is never taken as the job's output, and the media baseline waits for the project gallery to load, so existing tiles cannot be mistaken for new output

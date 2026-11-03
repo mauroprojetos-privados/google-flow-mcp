@@ -26,16 +26,23 @@ Run against a real PRO account through Windows Chrome, headless managed Chromium
 | Inline upscale refusal | `upscale: "4k"` on a plan without 4K delivered the original clip with `upscaleError`, job `completed` |
 | Fresh connection → restart (2026-11-03) | New account connected through the extension, then a new MCP process reopened its profile headless and reached the workspace without signing in again |
 | Session self-healing | An account demoted to `needs_reconnect` was re-verified on its next use and returned to `connected` without the extension |
+| `flow_health` (2026-11-03) | Quick and deep live checks: login confirmed in 1.6 s, every generation control present, 1,009 credits read |
+| Ingredients by name | Image with the character "Barista Lia" kept her look (glasses, curly hair, green apron) |
+| Frames + 360p | Omni 4 s from a local start image to a project end image: first and last frames match, 640x360, 4 credits estimated and measured |
+| `flow_download_scene` | "Cena teste cafe" exported as one MP4 |
+| Grid Architect cost | 4-shot Cinematic Movie grid with the default engine (Nano Banana 2 → 2.1): 0 credits measured |
+| Clip chaining (`startFrameFromJob`) | Clip B started exactly on clip A's last frame (4 credits each, Omni 360p); A was located by its durable `video-id` after its URL keys were removed |
+| Flow capacity failure | "Flow is experiencing high demand… you will be refunded" detected and reported; no credits spent |
 
 ## Pending validation
 
 - [ ] **Veo 3.1 Fast/Quality.** Only Lite and Omni were generated; confirm their duration controls and cost.
-- [ ] **Credit cost of upscale and Grid Architect.** Flow shows no estimate before these run; record the real cost from the account's credit balance.
+- [ ] **Upscale delivery and cost.** Flow upscales on its servers ("Upscaling your video… may take several minutes") and delivers the file as a browser download. Two 9:16 upscales arrived in 1–2 minutes; a 16:9 4 s clip requested three times (MCP plus two diagnostics) had not arrived after 30+ minutes, and no credits were charged by any request. Jobs now stay `upscaling` and `flow_job_status` re-requests the download at most every 5 minutes; confirm a slow upscale is eventually delivered and whether Flow ever charges for it.
 - [ ] **Language-independent UI** (low priority: the account's Flow UI is kept in English). Text selectors such as "Start generation", "Add to prompt", "Upload media" and "Done" assume English.
 
 ## Next
 
-- [ ] Expose Frames/Ingredients video modes and 360p/720p resolution as generation parameters (read by `flow_inspect_account`, not yet selectable).
 - [ ] Image upscale (1K original, 2K upscaled in the image Download menu).
-- [ ] Read the remaining credit balance so tools can report the real spend per job.
+- [ ] Avatars: verify `ingredients` with an avatar, its voice (the user's own?), Portuguese speech and cost; consider a voice parameter for characters ("Select a voice").
+- [ ] Older video jobs recorded before `video-id` (2026-11-03) cannot be located once their URL tokens rotate; regenerate them if needed.
 - [ ] Optional cleanup tool for test artifacts (scenes, characters, remixed tools) created in a dedicated project.

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { FlowError } from "./errors.js";
@@ -274,6 +274,17 @@ export class FlowStore {
     const job = await readJson<FlowJob | null>(path.join(this.jobsDir, `${jobId}.json`), null);
     if (!job) throw new FlowError("validation_error", `Flow job '${jobId}' was not found.`);
     return job;
+  }
+
+  /** Jobs updated within the last `withinMs`, newest first. Unreadable files are skipped. */
+  async listJobs(withinMs: number): Promise<FlowJob[]> {
+    await this.initialize();
+    const since = Date.now() - withinMs;
+    const names = (await readdir(this.jobsDir).catch(() => [] as string[])).filter((name) => name.endsWith(".json"));
+    const jobs = await Promise.all(names.map((name) => readJson<FlowJob | null>(path.join(this.jobsDir, name), null).catch(() => null)));
+    return jobs
+      .filter((job): job is FlowJob => Boolean(job?.id && job.updatedAt) && Date.parse(job!.updatedAt) >= since)
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
   }
 
   async saveJob(job: FlowJob): Promise<void> {

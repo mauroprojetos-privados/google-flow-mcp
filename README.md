@@ -282,6 +282,14 @@ Flow keeps these inside each project, so the MCP opens the project first:
 
 These tools return `status: "ui_discovered"` (with the visible controls and a screenshot) when the UI could not be completed, in which case nothing was submitted. A requested model, ratio, visual logic or shot count that the current UI does not offer fails with `unsupported_option` before any credits are spent.
 
+### Health check for agents
+
+`flow_health` answers "can Flow MCP work right now?" in one call: `status` (`ok`, `needs_login`, `access_unavailable`, `no_account`, `browser_missing`, `ui_changed`, `error`), a one-line `summary`, and the exact `nextAction`. By default it opens the saved profile to confirm the Flow login and reads the remaining credits; `live: false` answers from local state only; `deep: true` also opens a project and verifies the prompt, settings popover, model menu and Start generation still exist, so a Flow redesign shows up as `ui_changed` before any credits are spent. It also lists active jobs and recent failures.
+
+### Consistent characters, frames and drafts
+
+`flow_generate_video` and `flow_generate_image` accept `ingredients` — names of project characters or media (e.g. a character from `flow_list_characters`) — so the same character appears across clips. Video also takes `startFrame`/`endFrame` (a local image or a project image name, Flow's Frames mode) and `resolution` (`360p` drafts). `flow_download_scene` exports a scene as one MP4. Jobs record the measured `creditsSpent` next to Flow's `creditEstimate`.
+
 ### Connect once
 
 The Google session lives in the account's own managed Chromium profile (`%LOCALAPPDATA%\flow-mcp\profiles\<accountId>` on Windows), which the MCP always closes gracefully so Chromium saves its cookies. You connect through the extension once; later calls reuse that profile. If a check ever sees Flow signed out, the MCP reloads and checks again, and the account stays usable (`sessionRecheckPending`) until a real use confirms the session expired. Only then does a tool return `login_required` and ask for **Connect Flow** again.

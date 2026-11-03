@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { classifySettingsGroup, cleanCapabilityLabel, creditEstimateFrom, normalizeCapabilityId, parseDurationSeconds, parseOutputCount } from "../src/capabilities.js";
+import { classifySettingsGroup, cleanCapabilityLabel, creditEstimateFrom, normalizeCapabilityId, parseCreditBalance, parseDurationSeconds, parseOutputCount } from "../src/capabilities.js";
 
 test("normalizes Flow model labels independently of decoration", () => {
   assert.equal(normalizeCapabilityId("Gemini Omni Flash"), "omni-flash");
@@ -32,4 +32,11 @@ test("extracts the credit cost line and cleans new icon words", () => {
   assert.equal(creditEstimateFrom("A geração vai usar 20 créditos"), "A geração vai usar 20 créditos");
   assert.equal(creditEstimateFrom("Image\nVideo"), undefined);
   assert.equal(normalizeCapabilityId("volume_up Veo 3.1 - Fast"), "veo-3-1-fast");
+});
+
+test("parses the account credit balance", () => {
+  assert.equal(parseCreditBalance("movie_filter_auto 1,009 Google Flow credits Resets Nov 17"), 1009);
+  assert.equal(parseCreditBalance("250 créditos do Google Flow"), 250);
+  assert.equal(parseCreditBalance("1.009 Google Flow credits"), 1009);
+  assert.equal(parseCreditBalance("Upgrade"), undefined);
 });
