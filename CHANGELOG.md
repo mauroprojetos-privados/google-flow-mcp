@@ -2,6 +2,22 @@
 
 All notable changes to Google Flow MCP are documented here.
 
+## [0.4.0] - 2026-11-24
+
+Ideas from [gflow-cli](https://github.com/ffroliva/gflow-cli) (MIT), rewritten for this server; no code copied.
+
+### Added
+
+- `flow_extend_video`: Flow's own Extend from the clip editor (timeline + → Extend), one segment per call; chain segments by passing the previous extend job. The result is read from the clip's History (Flow keeps it as a new version of the same clip, not a gallery item) and downloaded through the editor's Download media → Original size. Refuses before submitting when Flow shows Extend disabled (`extend_unavailable`). Measured live 2026-11-24 on Omni 1.2 Flash 360p: 4 s → 8 s for 4 credits, continuous across the join
+- `dryRun` on `flow_generate_video`, `flow_generate_image` and `flow_extend_video`: applies the settings and returns Flow's quote and the balance without submitting (no job, no credits)
+- `maxCredits` on the same tools: refuses with `credit_limit_exceeded` before the Generate click when the quote is above the cap or missing
+- Every error reports `Charged: yes|no|maybe`, `Next action` (`retry`, `fix_request`, `reconnect`, `poll_job`, `download_again`, `wait_and_retry`, `update_mcp`, `report`) and the job ID; failed jobs store `charged` and `nextAction`. A failure before the Generate click is always `charged: no`
+
+### Changed
+
+- The skill uses Omni 1.2 Flash for cheap tests: Flow labels Omni 1.1 Flash, Veo 3.1 Fast and Veo 3.1 Quality "Leaving Dec 5" (their IDs now end in `-leaving-dec-5`)
+- A job that completes after a failed attempt drops the old `charged`/`nextAction`
+
 ## [0.3.0] - 2026-11-03
 
 ### Added

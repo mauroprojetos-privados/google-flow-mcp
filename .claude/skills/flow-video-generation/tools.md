@@ -1,6 +1,13 @@
-# google-flow MCP tools (v0.3.0)
+# google-flow MCP tools (v0.4.0)
 
 `accountId` is optional everywhere: omit it to use the verified default account. Tools marked 💳 spend Flow credits and require `confirmCreditSpend: true`.
+
+`flow_generate_video`, `flow_generate_image` and `flow_extend_video` also take:
+
+- `dryRun` (default false): apply the settings in Flow and return `{dryRun: true, submitted: false, creditEstimate, estimatedCredits, creditsAvailable, maxCredits, withinLimit, settings, notes}` without submitting. No job, no credits, `confirmCreditSpend` not needed.
+- `maxCredits?`: refuse with `credit_limit_exceeded` (nothing spent) when Flow's quote is higher, or when Flow shows no quote (extend mode never shows one).
+
+Every error text ends with `Charged: yes|no|maybe`, `Next action: …` and `Job: <id>` when there is one; failed jobs store `charged` and `nextAction`.
 
 ## Account
 
@@ -20,6 +27,7 @@
 |---|---|---|
 | 💳 `flow_generate_video` | `prompt`, `model` (id or `ui-default`), `aspectRatio` (`16:9`/`9:16`/`ui-default`), `durationSeconds?`, `outputs` 1–4, `referenceFiles[]` (absolute), `ingredients[]` (project asset names, e.g. a character), `videoMode` (`ingredients`/`frames`), `startFrame?`/`endFrame?` (absolute image path or project image name; implies `frames`), `startFrameFromJob?` (continue from an earlier video job's last frame, same project), `resolution?` (`360p`/`720p`), `upscale` (`none`/`1080p`/`highest_available`), `outputDirectory` (absolute), `fileName?` (stem), `download` (default true), `flowProject?` (dashboard name or project URL), `timeoutSeconds` (default 600) | Returns the job after a short wait. `creditEstimate` is the cost Flow displayed (measured costs per model: SKILL.md → Choosing a model by cost); `creditsBefore`/`creditsAfter`/`creditsSpent` are the measured balance. Frames mode has no ingredients. A refused inline upscale leaves `upscaleError` and delivers the original. |
 | 💳 `flow_generate_image` | same without `durationSeconds`/`upscale`/frames (keeps `ingredients`); ratios `16:9`, `4:3`, `1:1`, `3:4`, `9:16` | Image models: `nano-banana-2-1` (0 credits measured), `nano-banana-pro`, `nano-banana-2-lite` (not measured). |
+| 💳 `flow_extend_video` | `jobId` (a finished `flow_generate_video` job, or an earlier extend job for one more segment), `prompt` (what happens next), `outputDirectory?` (defaults to the source job's), `fileName?`, `download` (default true), `timeoutSeconds`, `maxCredits?`, `dryRun?` | One segment of Flow's Extend in the clip editor; returns a job with `kind: "extend"`, `extendOf`, `flowMediaId`, `sourceDurationSeconds`. The result is a new History version of the same Flow clip, downloaded via the editor's Download media → Original size. Omni 1.2 360p: +4 s for 4 credits. |
 | `flow_job_status` | `jobId`, `waitSeconds?` (0–60) | Poll until `completed`/`failed`; finalizes the authorized download. |
 | 💳 `flow_upscale_video` | `jobId`, `factor` (`1080p`, `highest_available`…), `timeoutSeconds` | Job must be `ready`/`completed`. Adds `<stem>-<jobId8>-<factor>.mp4` to `downloadedFiles`. A refused factor leaves the job intact. |
 | `flow_download_job` | `jobId` | Re-download the job's exact assets (also works after a failed download). |

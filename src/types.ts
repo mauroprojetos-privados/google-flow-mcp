@@ -1,3 +1,5 @@
+import type { ChargeState, NextAction } from "./errors.js";
+
 export const FLOW_URL = "https://flow.google.com/";
 
 export type MediaType = "video" | "image";
@@ -123,6 +125,27 @@ export interface FlowJob {
   /** Failure messages already on the page before submit; only new ones fail the job. */
   baselineFailureSignals?: number;
   generatedAssets?: MediaAssetIdentity[];
+  /** Set when the job failed: whether Flow may have billed it, and what to do next. */
+  charged?: ChargeState;
+  nextAction?: NextAction;
+  /** The credit cap the caller set; the submit was refused when Flow quoted more. */
+  maxCredits?: number;
+  /** "extend" = continuation of an earlier video job (flow_extend_video). */
+  kind?: "generation" | "extend";
+  /** extend: the video job this one continues. */
+  extendOf?: string;
+  /** Flow's own media id of the clip (from its editor URL /project/<id>/edit/<media id>). */
+  flowMediaId?: string;
+  /** extend: the model chip Flow showed in extend mode, e.g. "Extend (Veo 3.1 - Lite)". */
+  extendModel?: string;
+  /** extend: the source clip's length before the extension. */
+  sourceDurationSeconds?: number;
+  /** extend: asset tokens of the clip editor's History steps before submit. */
+  extendHistoryBaseline?: string[];
+  /** extend: asset token of the History step the extend produced. */
+  extendResultToken?: string;
+  /** Extend jobs that continued this clip, oldest first. */
+  extendedBy?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -153,6 +176,37 @@ export interface GenerationRequest {
   fileName?: string;
   download: boolean;
   timeoutSeconds: number;
+  /** Refuse before submitting when Flow's quoted cost is missing or above this. */
+  maxCredits?: number;
+}
+
+/** What a dry run found: the request configured in Flow, its quote, nothing submitted. */
+export interface DryRunResult {
+  dryRun: true;
+  submitted: false;
+  mediaType: MediaType | "extend";
+  flowProjectUrl?: string;
+  creditEstimate?: string;
+  estimatedCredits?: number;
+  creditsAvailable?: number;
+  maxCredits?: number;
+  withinLimit?: boolean;
+  settings: Record<string, unknown>;
+  notes: string[];
+  agentInstruction: string;
+}
+
+export interface ExtendRequest {
+  accountId?: string | undefined;
+  /** The finished video job to continue (an earlier extend job continues the newest version). */
+  jobId: string;
+  prompt: string;
+  outputDirectory?: string | undefined;
+  fileName?: string | undefined;
+  download: boolean;
+  timeoutSeconds: number;
+  maxCredits?: number | undefined;
+  dryRun: boolean;
 }
 
 export interface UiCapabilities {

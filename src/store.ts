@@ -262,6 +262,7 @@ export class FlowStore {
       ...(request.aspectRatio ? { aspectRatio: request.aspectRatio } : {}),
       ...(request.durationSeconds ? { durationSeconds: request.durationSeconds } : {}),
       ...(request.fileName ? { fileName: request.fileName } : {}),
+      ...(request.maxCredits !== undefined ? { maxCredits: request.maxCredits } : {}),
     };
     await this.saveJob(job);
     return job;
@@ -298,6 +299,8 @@ export class FlowStore {
     if (status !== "failed" && status !== "needs_attention") {
       if (!("error" in patch)) delete job.error;
       if (!("diagnosticScreenshot" in patch)) delete job.diagnosticScreenshot;
+      if (!("charged" in patch)) delete job.charged;
+      if (!("nextAction" in patch)) delete job.nextAction;
     }
     await this.saveJob(job);
     return job;

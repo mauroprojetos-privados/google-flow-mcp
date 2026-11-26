@@ -58,7 +58,7 @@ try {
     }
     console.log(await flow.connectAccount(id, labelParts.join(" ") || undefined, {
       browserMode: cdpUrl ? "attach_cdp" : "extension",
-      waitForBridgeSeconds: 60,
+      waitForBridgeSeconds: 300,
       waitForAccountSelectionSeconds,
       ...(cdpUrl ? { cdpUrl } : {}),
     }));

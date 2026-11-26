@@ -79,6 +79,29 @@ export function creditEstimateFrom(text: string): string | undefined {
   return line || undefined;
 }
 
+/** The number in Flow's cost line: "Generating will use 20 credits" → 20; no number → undefined. */
+export function creditsFromEstimate(text: string | undefined): number | undefined {
+  const match = (text ?? "").replace(/\s+/g, " ").match(/(\d{1,3}(?:[., ]\d{3})+|\d+)\s*(?:credits?|cr[eé]ditos?)\b/i);
+  if (!match?.[1]) return undefined;
+  return Number.parseInt(match[1].replace(/[^\d]/g, ""), 10);
+}
+
+/**
+ * Refuses a paid submit whose Flow quote is missing or above maxCredits. Called after the request
+ * is configured and before Generate is clicked, so a refusal never spends anything.
+ */
+export function creditLimitProblem(estimate: string | undefined, maxCredits: number | undefined): string | undefined {
+  if (maxCredits === undefined) return undefined;
+  const quoted = creditsFromEstimate(estimate);
+  if (quoted === undefined) {
+    return `maxCredits=${maxCredits} was set, but Flow showed no credit cost for this request, so the limit cannot be checked. Nothing was submitted.`;
+  }
+  if (quoted > maxCredits) {
+    return `Flow quotes ${quoted} credits ("${estimate}"), above maxCredits=${maxCredits}. Nothing was submitted.`;
+  }
+  return undefined;
+}
+
 /** "1,009 Google Flow credits" → 1009. Thousand separators may be "," or "." depending on locale. */
 export function parseCreditBalance(text: string): number | undefined {
   const match = text.replace(/\s+/g, " ").match(/(\d{1,3}(?:[.,\u00a0]\d{3})+|\d+)\s*(?:google\s+)?(?:flow\s+)?(?:ai\s+)?cr[eé]dit/i);

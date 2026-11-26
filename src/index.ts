@@ -14,7 +14,7 @@ import { assertExistingFiles, requireAbsoluteDirectory } from "./paths.js";
 import { FlowStore, isRecoverableAccount } from "./store.js";
 import type { FlowJob, GenerationRequest, UiCapabilities } from "./types.js";
 
-const SERVER_VERSION = "0.3.0";
+const SERVER_VERSION = "0.4.0";
 const store = new FlowStore();
 await store.initialize();
 const browsers = new BrowserManager(store);
@@ -79,6 +79,27 @@ const frameSource = z
 const confirmCreditSpend = z
   .literal(true)
   .describe("Must be true. Confirms the user explicitly authorized this operation to consume Google Flow/AI credits.");
+const confirmCreditSpendUnlessDryRun = z
+  .literal(true)
+  .optional()
+  .describe("Must be true for a real run: confirms the user explicitly authorized this operation to consume Google Flow/AI credits. Not needed when dryRun=true.");
+const maxCredits = z
+  .number()
+  .int()
+  .min(0)
+  .max(100_000)
+  .optional()
+  .describe("Credit cap for this call. The MCP reads the cost Flow quotes before submitting and refuses (credit_limit_exceeded, nothing spent) when the quote is higher, or when Flow shows no quote at all. Set it to the budget the user approved.");
+const dryRun = z
+  .boolean()
+  .default(false)
+  .describe("true = apply the settings in Flow and return its credit quote and the balance WITHOUT submitting: no job, no credits. Use it to show the user the cost before a paid run.");
+
+function requireSpendConfirmation(input: { dryRun: boolean; confirmCreditSpend?: true | undefined }): void {
+  if (!input.dryRun && input.confirmCreditSpend !== true) {
+    throw new FlowError("validation_error", "confirmCreditSpend must be true for a real run (or set dryRun=true to only read the quote).");
+  }
+}
 
 server.registerTool(
   "flow_help",
@@ -95,7 +116,10 @@ server.registerTool(
         product: "Google Flow MCP",
         summary: "Create Google Flow videos and images from natural-language requests, discover the exact options on the connected account, use real Flow upscaling, and download validated media into the user's project.",
         capabilities: [
-          "Generate one or more videos with live Flow video models such as Omni 1.1 Flash or the available Veo 3.1 variants",
+          "Generate one or more videos with live Flow video models such as Omni 1.2 Flash or Veo 3.1 Lite",
+          "Make a clip longer without a cut with Flow's Extend, one segment per call (flow_extend_video)",
+          "Show Flow's credit quote and the balance before spending (dryRun) and cap a call's cost (maxCredits)",
+          "Say in every error whether Flow billed it and what to do next (Charged / Next action)",
           "Generate or edit images with the available Nano Banana variants (Pro, 2.1, 2 Lite)",
           "Use prompts in any language",
           "Select live aspect ratios, output counts, and video durations exactly as Flow offers them; unsupported values fail before any credits are spent",
@@ -111,7 +135,9 @@ server.registerTool(
           "List My Tools, Community and Template tools and scan Flow sections for diagnostics (flow_list_tools, flow_discover_ui)",
         ],
         exampleRequests: [
-          "Create one 16:9 Omni 1.1 Flash video of a glass jellyfish floating through a rainy neon city and save it in my project.",
+          "Create one 16:9 Omni 1.2 Flash video of a glass jellyfish floating through a rainy neon city and save it in my project.",
+          "How many credits would a 360p vertical test clip cost? Do not generate yet.",
+          "Extend that clip by one more segment where the jellyfish swims out of frame.",
           "Generate a vertical 9:16 image with Nano Banana 2.1 using this reference image.",
           "Inspect my Flow account and tell me which models, ratios, durations, output counts, and upscales are available.",
           "Upscale the last generated video to the highest option my Flow account currently offers.",
@@ -384,12 +410,15 @@ server.registerTool(
       fileName: z.string().max(120).optional().describe("Optional safe file stem. The job ID and downloaded extension are added automatically."),
       download: z.boolean().default(true).describe("When true, download ready outputs immediately. When false, leave them in Flow and return the job."),
       timeoutSeconds,
-      confirmCreditSpend,
+      maxCredits,
+      dryRun,
+      confirmCreditSpend: confirmCreditSpendUnlessDryRun,
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   },
   async (input) => {
     try {
+      requireSpendConfirmation(input);
       const account = await store.requireConnectedAccount(input.accountId);
       const request: GenerationRequest = {
         accountId: account.id,
@@ -408,8 +437,9 @@ server.registerTool(
         ...(input.aspectRatio !== "ui-default" ? { aspectRatio: input.aspectRatio } : {}),
         ...(input.durationSeconds ? { durationSeconds: input.durationSeconds } : {}),
         ...(input.fileName ? { fileName: input.fileName } : {}),
+        ...(input.maxCredits !== undefined ? { maxCredits: input.maxCredits } : {}),
       };
-      return ok(await flow.generate(request));
+      return ok(input.dryRun ? await flow.previewGeneration(request) : await flow.generate(request));
     } catch (error) {
       return failed(error);
     }
@@ -434,12 +464,15 @@ server.registerTool(
       fileName: z.string().max(120).optional().describe("Optional safe file stem. The job ID and downloaded extension are added automatically."),
       download: z.boolean().default(true).describe("Download ready outputs when true; otherwise return the Flow job without downloading."),
       timeoutSeconds,
-      confirmCreditSpend,
+      maxCredits,
+      dryRun,
+      confirmCreditSpend: confirmCreditSpendUnlessDryRun,
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   },
   async (input) => {
     try {
+      requireSpendConfirmation(input);
       const account = await store.requireConnectedAccount(input.accountId);
       const request: GenerationRequest = {
         accountId: account.id,
@@ -456,8 +489,9 @@ server.registerTool(
         ...(input.model !== "ui-default" ? { model: input.model } : {}),
         ...(input.aspectRatio !== "ui-default" ? { aspectRatio: input.aspectRatio } : {}),
         ...(input.fileName ? { fileName: input.fileName } : {}),
+        ...(input.maxCredits !== undefined ? { maxCredits: input.maxCredits } : {}),
       };
-      return ok(await flow.generate(request));
+      return ok(input.dryRun ? await flow.previewGeneration(request) : await flow.generate(request));
     } catch (error) {
       return failed(error);
     }
@@ -500,6 +534,45 @@ server.registerTool(
   async ({ jobId, factor, timeoutSeconds: timeout }) => {
     try {
       return ok(await flow.upscaleJob(jobId, factor, timeout));
+    } catch (error) {
+      return failed(error);
+    }
+  },
+);
+
+server.registerTool(
+  "flow_extend_video",
+  {
+    title: "Extend a Google Flow Video Clip",
+    description: `The exclusive path to make a Flow clip longer without a cut: Flow's own Extend continues the shot (motion and audio carry across) from a finished video job, one segment per call. For N segments call it N times, each with the previous extend job's ID (Flow continues the newest version). On Omni, Flow grows the same clip in place (about +4 s, 12 credits measured by gflow on 2026-11-08); other models may return a separate clip. Returns a persistent job: poll flow_job_status with its ID; never extend again to "retry". Use dryRun=true first to see the extend model and the balance without spending. Requires explicit credit authorization. ${FLOW_TOOL_GUARD}`,
+    inputSchema: {
+      accountId: connectedAccountId,
+      jobId: z.string().uuid().describe("Finished video job to continue: from flow_generate_video, or an earlier flow_extend_video job to add one more segment."),
+      prompt: z.string().min(3).max(20_000).describe("What happens next in the same shot (camera, action, sound). Flow keeps the source clip's look and aspect ratio."),
+      outputDirectory: outputDirectory.optional().describe("Absolute directory for the extended clip. Defaults to the source job's directory."),
+      fileName: z.string().max(120).optional().describe("Optional safe file stem. The job ID and extension are added automatically."),
+      download: z.boolean().default(true).describe("Download the extended clip when ready."),
+      timeoutSeconds,
+      maxCredits,
+      dryRun,
+      confirmCreditSpend: confirmCreditSpendUnlessDryRun,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  },
+  async (input) => {
+    try {
+      requireSpendConfirmation(input);
+      return ok(await flow.extendVideo({
+        ...(input.accountId ? { accountId: input.accountId } : {}),
+        jobId: input.jobId,
+        prompt: input.prompt,
+        ...(input.outputDirectory ? { outputDirectory: requireAbsoluteDirectory(input.outputDirectory) } : {}),
+        ...(input.fileName ? { fileName: input.fileName } : {}),
+        download: input.download,
+        timeoutSeconds: input.timeoutSeconds,
+        ...(input.maxCredits !== undefined ? { maxCredits: input.maxCredits } : {}),
+        dryRun: input.dryRun,
+      }));
     } catch (error) {
       return failed(error);
     }

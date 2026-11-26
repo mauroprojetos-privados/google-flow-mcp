@@ -1,12 +1,14 @@
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { APIResponse, Download, Frame, Locator, Page } from "playwright";
+import type { APIResponse, Download, Frame, Locator, Page, Request } from "playwright";
 import { preferredPersistentApprovalIndex } from "./approval.js";
 import { BrowserManager } from "./browser-manager.js";
 import {
   classifySettingsGroup,
   cleanCapabilityLabel,
   creditEstimateFrom,
+  creditLimitProblem,
+  creditsFromEstimate,
   normalizeCapabilityId,
   parseCreditBalance,
   parseDurationSeconds,
@@ -17,13 +19,31 @@ import {
   type SettingsGroupKind,
 } from "./capabilities.js";
 import { CookieBridge } from "./cookie-bridge.js";
-import { FlowError } from "./errors.js";
-import { mediaExtension, probeMedia } from "./media.js";
+import { annotateCharge, FlowError } from "./errors.js";
 import {
+  clipEditorUrl,
+  EXTEND_SELECTORS,
+  extendModelKey,
+  extendModelLabel,
+  grewInPlace,
+  HISTORY_SELECTORS,
+  mediaIdFromEditorUrl,
+  newHistoryStep,
+  playerDurationSeconds,
+  tokensOfKeys,
+  type HistoryStep,
+} from "./extend.js";
+import { generatedImageMismatch, imageDimensions, mediaExtension, probeMedia } from "./media.js";
+import {
+  extractNewMediaIds,
   flattenMediaKeys,
+  fullSizeAssetUrl,
   identitiesFor,
+  requestCarriesPrompt,
   resolveMediaIdentities,
+  selectGeneratedMedia,
   selectNewMedia,
+  type GeneratedSelection,
   type MediaSnapshot,
 } from "./media-selection.js";
 import { canonicalFlowProjectUrl, FLOW_SECTIONS, flowProjectId, flowSectionUrl, isFlowUrl, type FlowSection } from "./navigation.js";
@@ -43,6 +63,8 @@ import {
   type CharacterResult,
   type CreateCharacterRequest,
   type CreateSceneRequest,
+  type DryRunResult,
+  type ExtendRequest,
   type FlowJob,
   type GenerationRequest,
   type GridArchitectRequest,
@@ -136,6 +158,61 @@ export class FlowAdapter {
     private readonly browsers: BrowserManager,
     private readonly cookieBridge: CookieBridge,
   ) {}
+
+  /** Media ids Flow's network responses reported per submitted job (in memory, best effort). */
+  private readonly generationWatches = new Map<string, { prompt: string; armedAt: number; ids: Set<string> }>();
+  private readonly watchedPages = new WeakSet<Page>();
+  private readonly watchedRequests = new WeakMap<Request, { jobId: string; body: string }>();
+
+  /**
+   * Records the media ids in the responses to requests that carry this job's prompt. Each request is
+   * bound to the most recently armed job whose prompt it carries, i.e. the submission in progress.
+   */
+  private watchGenerationResponses(page: Page, jobId: string, prompt: string): void {
+    this.generationWatches.set(jobId, { prompt, armedAt: Date.now(), ids: new Set() });
+    while (this.generationWatches.size > 50) this.generationWatches.delete(this.generationWatches.keys().next().value!);
+    if (this.watchedPages.has(page)) return;
+    this.watchedPages.add(page);
+    page.on("request", (request) => {
+      try {
+        if (request.method() !== "POST") return;
+        const body = request.postData();
+        if (!body || body.length > 4_000_000) return;
+        const recent = [...this.generationWatches].filter(([, watch]) => Date.now() - watch.armedAt < 15 * 60_000).reverse();
+        const owner = recent.find(([, watch]) => requestCarriesPrompt(body, watch.prompt));
+        if (owner) this.watchedRequests.set(request, { jobId: owner[0], body });
+      } catch {
+        // Diagnostics only: selection still works from the gallery.
+      }
+    });
+    page.on("response", (response) => {
+      const bound = this.watchedRequests.get(response.request());
+      if (!bound) return;
+      void response.text().then((text) => {
+        const watch = this.generationWatches.get(bound.jobId);
+        if (watch) for (const id of extractNewMediaIds(text, bound.body)) watch.ids.add(id);
+      }).catch(() => undefined);
+    });
+  }
+
+  /** What other jobs of this account mean for picking this job's tiles. */
+  private async selectionContext(job: FlowJob): Promise<{ claimedKeys: string[]; newerUnresolvedOutputs: number }> {
+    const jobs = await this.store.listJobs(7 * 24 * 60 * 60_000);
+    const project = flowProjectId(job.flowProjectUrl ?? "");
+    const claimedKeys: string[] = [];
+    let newerUnresolvedOutputs = 0;
+    for (const other of jobs) {
+      if (other.id === job.id || other.accountId !== job.accountId) continue;
+      for (const asset of other.generatedAssets ?? []) claimedKeys.push(...asset.keys);
+      const sameProject = project !== undefined && flowProjectId(other.flowProjectUrl ?? "") === project;
+      const unresolved = ["submitted", "processing"].includes(other.status) && !other.generatedAssets?.length;
+      const recent = Date.now() - Date.parse(other.updatedAt) < 45 * 60_000;
+      if (sameProject && unresolved && recent && other.mediaType === job.mediaType && other.createdAt > job.createdAt) {
+        newerUnresolvedOutputs += Math.max(1, other.outputs);
+      }
+    }
+    return { claimedKeys, newerUnresolvedOutputs };
+  }
 
   async connectAccount(
     accountId?: string,
@@ -396,6 +473,8 @@ export class FlowAdapter {
     return this.browsers.runExclusive(account.id, async () => {
       const job = await this.store.createJob({ ...request, accountId: account.id });
       let page: Page | undefined;
+      // Everything before the Generate click is free: a failure there never bills.
+      let submitted = false;
       try {
         page = await this.readyPage(account.id, true);
         await this.store.updateJob(job, "configuring", { flowProjectUrl: page.url() });
@@ -413,10 +492,19 @@ export class FlowAdapter {
           flowProjectUrl: page.url(),
           ...(creditEstimate ? { creditEstimate } : {}),
         });
+        const overLimit = creditLimitProblem(creditEstimate, request.maxCredits);
+        if (overLimit) {
+          throw new FlowError("credit_limit_exceeded", overLimit, [
+            "Tell the user the quoted cost and ask before raising maxCredits, or pick a cheaper model, resolution, duration or output count.",
+          ]);
+        }
         if (request.videoMode === "frames") await this.attachFrames(page, request.startFrame, request.endFrame);
         else await this.attachReferences(page, request.referenceFiles, request.ingredients ?? []);
         await this.fillPrompt(page, request.prompt);
 
+        // New cards are inserted at the top; a gallery left scrolled down by an earlier download
+        // would keep them unmounted.
+        await this.scrollGalleryToTop(page);
         const baselineSnapshots = await this.stableMediaBaseline(page, request.mediaType);
         const baseline = baselineSnapshots.length;
         const baselineMediaKeys = flattenMediaKeys(baselineSnapshots);
@@ -427,25 +515,453 @@ export class FlowAdapter {
           baselineFailureSignals,
           flowProjectUrl: page.url(),
         });
+        this.watchGenerationResponses(page, job.id, request.prompt);
+        submitted = true;
         await this.clickGenerate(page, request.mediaType, baseline, baselineFailureSignals);
         await this.store.updateJob(job, "processing");
 
-        const generated = await this.waitForNewMedia(
-          page,
-          request.mediaType,
-          baselineMediaKeys,
-          request.outputs,
-          Math.min(request.timeoutSeconds, 20),
-          baselineFailureSignals,
-        );
+        const generated = await this.waitForGeneratedMedia(page, job, Math.min(request.timeoutSeconds, 20));
         if (!generated) return job;
         await this.store.updateJob(job, "ready", { generatedAssets: identitiesFor(await this.withVideoIds(page, job.mediaType, generated)) });
         return await this.finalizeReadyJob(page, job, Math.min(request.timeoutSeconds, 20));
       } catch (error) {
-        await this.recordJobError(job, page, error);
-        throw error;
+        const annotated = annotateCharge(error, { submitted, jobId: job.id });
+        await this.recordJobError(job, page, annotated);
+        throw annotated;
       }
     });
+  }
+
+  /**
+   * Opens the project, applies every requested setting and reads Flow's quote and the balance,
+   * without attaching inputs, typing the prompt or submitting. Creates no job and spends nothing.
+   */
+  async previewGeneration(input: GenerationRequest): Promise<DryRunResult> {
+    const account = await this.store.requireConnectedAccount(input.accountId);
+    let flowProject = input.flowProject;
+    const notes: string[] = [];
+    if (input.startFrameFromJob) {
+      const sourceJob = await this.store.getJob(input.startFrameFromJob);
+      if (sourceJob.accountId !== account.id || sourceJob.mediaType !== "video" || !sourceJob.generatedAssets?.length) {
+        throw new FlowError("validation_error", `Job ${sourceJob.id} is not a finished video job of account '${account.id}', so it has no last frame to continue from.`);
+      }
+      flowProject ??= sourceJob.flowProjectUrl;
+      notes.push("The last frame of the source job is extracted and attached only on the real run.");
+    }
+    const request: GenerationRequest = {
+      ...input,
+      ...(input.startFrameFromJob ? { videoMode: "frames" as const } : {}),
+      ...(flowProject ? { flowProject } : {}),
+    };
+    return this.browsers.runExclusive(account.id, async () => {
+      const page = await this.readyPage(account.id, true);
+      await this.openProject(page, request.flowProject);
+      const creditsAvailable = await this.readCreditBalance(page);
+      const { creditEstimate } = await this.configureGeneration(page, request);
+      const estimatedCredits = creditsFromEstimate(creditEstimate);
+      if (!creditEstimate) notes.push("Flow showed no credit cost line for this request.");
+      if (request.referenceFiles.length || request.ingredients?.length || request.startFrame || request.endFrame) {
+        notes.push("References, ingredients and frames are attached only on the real run; Flow's quote does not depend on them so far.");
+      }
+      if (estimatedCredits !== undefined && creditsAvailable !== null && estimatedCredits > creditsAvailable) {
+        notes.push(`The balance (${creditsAvailable}) is below the quote (${estimatedCredits}).`);
+      }
+      const limitProblem = creditLimitProblem(creditEstimate, request.maxCredits);
+      return {
+        dryRun: true,
+        submitted: false,
+        mediaType: request.mediaType,
+        flowProjectUrl: page.url(),
+        ...(creditEstimate ? { creditEstimate } : {}),
+        ...(estimatedCredits !== undefined ? { estimatedCredits } : {}),
+        ...(creditsAvailable !== null ? { creditsAvailable } : {}),
+        ...(request.maxCredits !== undefined ? { maxCredits: request.maxCredits, withinLimit: !limitProblem } : {}),
+        settings: {
+          model: request.model ?? "ui-default",
+          aspectRatio: request.aspectRatio ?? "ui-default",
+          ...(request.durationSeconds ? { durationSeconds: request.durationSeconds } : {}),
+          ...(request.resolution ? { resolution: request.resolution } : {}),
+          ...(request.videoMode ? { videoMode: request.videoMode } : {}),
+          outputs: request.outputs,
+          upscale: request.upscale,
+        },
+        notes,
+        agentInstruction: limitProblem
+          ? `${limitProblem} Tell the user before submitting.`
+          : "Nothing was submitted. Show the user the quote; to generate, call the same tool again without dryRun and with confirmCreditSpend=true (keep maxCredits to cap the cost).",
+      };
+    });
+  }
+
+  /**
+   * Continues a finished video job by one segment with Flow's own Extend, in the clip editor. An
+   * extend job can itself be extended again: Flow continues the newest version of the clip.
+   * dryRun walks to the extend prompt and reads what Flow shows, without typing or submitting.
+   */
+  async extendVideo(input: ExtendRequest): Promise<FlowJob | DryRunResult> {
+    const preview = await this.store.getJob(input.jobId);
+    const account = await this.store.requireConnectedAccount(input.accountId ?? preview.accountId);
+    if (preview.accountId !== account.id) {
+      throw new FlowError("validation_error", `Job ${preview.id} belongs to account '${preview.accountId}', not '${account.id}'.`);
+    }
+    if (preview.mediaType !== "video" || !preview.generatedAssets?.length || !["ready", "completed", "upscaling"].includes(preview.status)) {
+      throw new FlowError("validation_error", `Job ${preview.id} is not a finished video job, so there is no clip to extend.`);
+    }
+    if (!preview.flowProjectUrl || !flowProjectId(preview.flowProjectUrl)) {
+      throw new FlowError("validation_error", `Job ${preview.id} has no Flow project URL recorded, so its clip cannot be opened in the editor.`);
+    }
+    const projectUrl = canonicalFlowProjectUrl(preview.flowProjectUrl);
+    return this.browsers.runExclusive(account.id, async () => {
+      const source = await this.store.getJob(input.jobId);
+      let job: FlowJob | undefined;
+      let page: Page | undefined;
+      let submitted = false;
+      try {
+        page = await this.readyPage(account.id, true);
+        await this.openProject(page, projectUrl);
+        const creditsBefore = await this.readCreditBalance(page);
+        const mediaId = await this.openClipEditor(page, source, projectUrl);
+        // Extend continues the version the editor shows: pick the source's own History step.
+        await this.selectHistoryStep(page, source);
+        const historyBaseline = (await this.historySteps(page)).map((step) => step.token).filter((token): token is string => Boolean(token));
+        const sourceDurationSeconds = source.mediaProbe?.find((probe) => probe.durationSeconds)?.durationSeconds
+          ?? await this.editorClipDuration(page)
+          ?? source.durationSeconds;
+        const { editor, extendModel, creditEstimate } = await this.enterExtendMode(page);
+        const estimatedCredits = creditsFromEstimate(creditEstimate);
+        const limitProblem = creditLimitProblem(creditEstimate, input.maxCredits);
+
+        if (input.dryRun) {
+          await this.leaveClipEditor(page, projectUrl);
+          const notes = [
+            "Extend adds one segment per call; call again with the new job ID to go further.",
+            "Measured 2026-11-24 on Omni 1.2 Flash 360p: +4 s (4 s → 8 s) for 4 credits, saved as a new version in the clip's History. gflow measured 12 credits for an Omni 1.1 extend on 2026-11-08.",
+          ];
+          if (!creditEstimate) notes.push("Flow showed no credit cost in extend mode, so maxCredits cannot be checked: a real run with maxCredits set is refused.");
+          if (creditsBefore !== null && creditsBefore < 12) notes.push(`The balance (${creditsBefore}) is low: gflow saw Extend disabled on an account holding 12 credits.`);
+          return {
+            dryRun: true,
+            submitted: false,
+            mediaType: "extend",
+            flowProjectUrl: projectUrl,
+            ...(creditEstimate ? { creditEstimate } : {}),
+            ...(estimatedCredits !== undefined ? { estimatedCredits } : {}),
+            ...(creditsBefore !== null ? { creditsAvailable: creditsBefore } : {}),
+            ...(input.maxCredits !== undefined ? { maxCredits: input.maxCredits, withinLimit: !limitProblem } : {}),
+            settings: {
+              sourceJobId: source.id,
+              flowMediaId: mediaId,
+              ...(extendModel ? { extendModel } : {}),
+              ...(sourceDurationSeconds !== undefined ? { sourceDurationSeconds } : {}),
+            },
+            notes,
+            agentInstruction: limitProblem
+              ? `${limitProblem} Tell the user before extending.`
+              : "Nothing was submitted. Tell the user the extend model and cost information; to extend, call flow_extend_video again without dryRun and with confirmCreditSpend=true.",
+          } satisfies DryRunResult;
+        }
+        if (limitProblem) {
+          throw new FlowError("credit_limit_exceeded", limitProblem, [
+            "Run flow_extend_video with dryRun=true to see what Flow shows, then ask the user; omit maxCredits only with their approval.",
+          ]);
+        }
+
+        job = await this.store.createJob({
+          accountId: account.id,
+          mediaType: "video",
+          prompt: input.prompt,
+          outputs: 1,
+          referenceFiles: [],
+          upscale: "none",
+          outputDirectory: input.outputDirectory ?? source.outputDirectory,
+          download: input.download,
+          timeoutSeconds: input.timeoutSeconds,
+          flowProject: projectUrl,
+          ...(input.fileName ? { fileName: input.fileName } : {}),
+          ...(input.maxCredits !== undefined ? { maxCredits: input.maxCredits } : {}),
+        });
+        await this.store.updateJob(job, "configuring", {
+          kind: "extend",
+          extendOf: source.id,
+          flowMediaId: mediaId,
+          flowProjectUrl: projectUrl,
+          creditConfirmationMode: "direct_generation",
+          // The result is read from the clip editor's History, not from the gallery.
+          baselineMediaKeys: [],
+          extendHistoryBaseline: historyBaseline,
+          ...(source.aspectRatio ? { aspectRatio: source.aspectRatio } : {}),
+          ...(extendModel ? { extendModel } : {}),
+          ...(creditEstimate ? { creditEstimate } : {}),
+          ...(creditsBefore !== null ? { creditsBefore } : {}),
+          ...(sourceDurationSeconds !== undefined ? { sourceDurationSeconds } : {}),
+        });
+
+        await editor.click();
+        await page.keyboard.press("ControlOrMeta+A");
+        await page.keyboard.insertText(input.prompt);
+        const submit = page.locator(EXTEND_SELECTORS.submit).first();
+        const enabledBy = Date.now() + 5_000;
+        while (Date.now() < enabledBy && !(await submit.isEnabled().catch(() => false))) await page.waitForTimeout(250);
+        if (!(await submit.isVisible().catch(() => false)) || !(await submit.isEnabled().catch(() => false))) {
+          throw new FlowError("ui_changed", "Flow's extend Generate button did not become available after typing the prompt. Nothing was submitted.", [], { charged: "no" });
+        }
+        await this.store.updateJob(job, "submitted");
+        const sentRequest = page.waitForRequest(
+          (request) => request.method() === "POST" && request.url().includes(EXTEND_SELECTORS.submitRpc),
+          { timeout: 30_000 },
+        ).catch(() => null);
+        submitted = true;
+        await submit.click();
+        const sent = await sentRequest;
+        const response = sent ? await sent.response().catch(() => null) : null;
+        if (response && !response.ok()) {
+          const status = response.status();
+          throw new FlowError("generation_failed", `Flow answered the extend request with HTTP ${status}.`, [
+            "Report it to the user; check flow_health before trying again.",
+          ], { charged: status >= 400 && status < 500 ? "no" : "maybe", nextAction: "report" });
+        }
+        const modelKey = extendModelKey(sent?.postData());
+        await this.store.updateJob(job, "processing", {
+          ...(modelKey ? { extendModel: extendModel ? `${extendModel} [${modelKey}]` : modelKey } : {}),
+        });
+        await this.store.updateJob(source, source.status, {
+          flowMediaId: mediaId,
+          extendedBy: [...(source.extendedBy ?? []), job.id],
+        });
+
+        return await this.settleExtend(page, job, Math.min(input.timeoutSeconds, 30));
+      } catch (error) {
+        const annotated = annotateCharge(error, { submitted, jobId: job?.id });
+        if (job) await this.recordJobError(job, page, annotated);
+        else if (page) await this.leaveClipEditor(page, projectUrl).catch(() => undefined);
+        throw annotated;
+      }
+    });
+  }
+
+  /** Opens the clip editor of a video job: by its recorded media id, or by clicking its tracked tile. */
+  private async openClipEditor(page: Page, source: FlowJob, projectUrl: string): Promise<string> {
+    const known = source.flowMediaId ? clipEditorUrl(projectUrl, source.flowMediaId) : undefined;
+    if (known) {
+      await page.goto(known, { waitUntil: "domcontentloaded" });
+    } else {
+      const [snapshot] = await this.trackedSnapshots(page, source);
+      const tile = this.mediaLocator(page, "video").nth(snapshot!.index);
+      await tile.scrollIntoViewIfNeeded().catch(() => undefined);
+      await tile.click();
+      await page.waitForURL((url) => Boolean(mediaIdFromEditorUrl(url.href)), { timeout: 15_000 }).catch(() => undefined);
+    }
+    const mediaId = mediaIdFromEditorUrl(page.url());
+    if (!mediaId || (source.flowMediaId && mediaId !== source.flowMediaId)) {
+      throw new FlowError("ui_changed", `Opening job ${source.id}'s clip did not reach its editor (landed on ${new URL(page.url()).pathname}). Nothing was submitted.`, [], { charged: "no" });
+    }
+    if (!source.flowMediaId) await this.store.updateJob(source, source.status, { flowMediaId: mediaId });
+    return mediaId;
+  }
+
+  /** Timeline + → Extend; refuses (extend_unavailable) when Flow shows the item disabled. */
+  private async enterExtendMode(page: Page): Promise<{ editor: Locator; extendModel?: string | undefined; creditEstimate?: string | undefined }> {
+    const addClip = page.locator(EXTEND_SELECTORS.addClip).first();
+    await addClip.waitFor({ state: "visible", timeout: 20_000 }).catch(() => undefined);
+    if (!(await addClip.isVisible().catch(() => false))) {
+      throw new FlowError("ui_changed", "The clip editor shows no timeline add-clip (+) button. Nothing was submitted.", [], { charged: "no" });
+    }
+    await addClip.click();
+    const item = page.locator(EXTEND_SELECTORS.menuItem).filter({ has: page.locator(ICON, { hasText: EXTEND_SELECTORS.menuIcon }) }).first();
+    await item.waitFor({ state: "visible", timeout: 5_000 }).catch(() => undefined);
+    if (!(await item.isVisible().catch(() => false))) {
+      await page.keyboard.press("Escape").catch(() => undefined);
+      throw new FlowError("ui_changed", "The timeline menu has no Extend item. Nothing was submitted.", [], { charged: "no" });
+    }
+    const isDisabled = () => item.evaluate((element) => element.hasAttribute("disabled")
+      || element.getAttribute("aria-disabled") === "true"
+      || element.classList.contains("mat-mdc-menu-item-disabled")).catch(() => false);
+    const graceUntil = Date.now() + 3_000;
+    while (await isDisabled() && Date.now() < graceUntil) await page.waitForTimeout(250);
+    if (await isDisabled()) {
+      const upgradeLink = await page.locator(".cdk-overlay-pane flow-menu-item-actions a").count().catch(() => 0);
+      await page.keyboard.press("Escape").catch(() => undefined);
+      throw new FlowError("extend_unavailable", "Flow shows the Extend item disabled for this clip on this account. Nothing was submitted.", [
+        upgradeLink ? "Flow shows a Google AI plan upgrade link next to it: the plan or a low balance gates Extend." : "The plan or a low balance may gate Extend.",
+        "Check the balance with flow_health (live.creditsRemaining); gflow saw Extend disabled on an account holding 12 credits.",
+      ], { charged: "no", nextAction: "report" });
+    }
+    await item.click();
+    const editor = page.locator(EXTEND_SELECTORS.promptEditor).first();
+    await editor.waitFor({ state: "visible", timeout: 10_000 }).catch(() => undefined);
+    if (!(await editor.isVisible().catch(() => false))) {
+      throw new FlowError("ui_changed", "Flow did not show the extend prompt after choosing Extend. Nothing was submitted.", [], { charged: "no" });
+    }
+    await page.waitForTimeout(500);
+    const boxText = await page.locator(EXTEND_SELECTORS.promptBox).first().innerText().catch(() => "");
+    return { editor, extendModel: extendModelLabel(boxText), creditEstimate: creditEstimateFrom(boxText) };
+  }
+
+  private async leaveClipEditor(page: Page, projectUrl: string): Promise<void> {
+    await page.keyboard.press("Escape").catch(() => undefined);
+    await page.goto(projectUrl, { waitUntil: "domcontentloaded" }).catch(() => undefined);
+  }
+
+  /** Length of the clip version the editor shows, from its player's time display. */
+  private async editorClipDuration(page: Page): Promise<number | undefined> {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const seconds = playerDurationSeconds(await page.locator("body").innerText({ timeout: 5_000 }).catch(() => ""));
+      if (seconds) return seconds;
+      await page.waitForTimeout(500);
+    }
+    return undefined;
+  }
+
+  /** The clip editor's History steps, oldest first. */
+  private async historySteps(page: Page): Promise<HistoryStep[]> {
+    const steps = page.locator(HISTORY_SELECTORS.step);
+    if (!(await steps.count())) {
+      // The panel can be hidden; its toggle is the "history" icon button in the editor header.
+      const toggle = await firstVisible([page.locator("button").filter({ has: page.locator(ICON, { hasText: /^history$/ }) })]);
+      if (toggle && /show/i.test(await toggle.innerText().catch(() => ""))) {
+        await toggle.click().catch(() => undefined);
+        await page.waitForTimeout(800);
+      }
+    }
+    return steps.evaluateAll((elements) => elements.map((element) => {
+      const image = element.querySelector("flow-video-tile img") as HTMLImageElement | null;
+      const raw = image?.currentSrc || image?.getAttribute("src") || "";
+      const text = (element.textContent ?? "").replace(/\s+/g, " ").trim();
+      return {
+        token: raw.match(/\/asb\/([^=?#/]+)/)?.[1],
+        pending: /\b\d{1,3}\s*%/.test(text) || !raw,
+        failed: /failed|falh|went wrong|try again|unable/i.test(text) && !raw,
+        text: text.slice(0, 200),
+      };
+    }));
+  }
+
+  /** Shows the History version of this job in the editor (extend continues the version shown). */
+  private async selectHistoryStep(page: Page, job: FlowJob): Promise<void> {
+    const tokens = tokensOfKeys(job.generatedAssets?.flatMap((asset) => asset.keys) ?? []);
+    const deadline = Date.now() + 15_000;
+    let steps = await this.historySteps(page);
+    while (!steps.length && Date.now() < deadline) {
+      await page.waitForTimeout(500);
+      steps = await this.historySteps(page);
+    }
+    const index = steps.findIndex((step) => step.token && tokens.includes(step.token));
+    if (index < 0) {
+      if (job.kind === "extend") {
+        throw new FlowError("generated_asset_not_found", `The clip's History does not list the version job ${job.id} produced. Nothing was submitted.`, [], { charged: "no", nextAction: "report" });
+      }
+      return; // A generation's own clip is the version the editor opens with.
+    }
+    await page.locator(HISTORY_SELECTORS.step).nth(index).locator(HISTORY_SELECTORS.thumbnail).first().click();
+    await page.waitForTimeout(1_500);
+  }
+
+  /** Waits in the clip editor for the extend's History step, then delivers it. */
+  private async settleExtend(page: Page, job: FlowJob, timeoutSeconds: number): Promise<FlowJob> {
+    if (!job.extendResultToken) {
+      const token = await this.waitForExtendStep(page, job, timeoutSeconds);
+      if (!token) return job;
+      await this.store.updateJob(job, "ready", { extendResultToken: token, generatedAssets: [{ keys: [`asset-token:${token}`] }] });
+    }
+    if (job.downloadRequested) {
+      await this.store.updateJob(job, "downloading");
+      await this.downloadExtendResult(page, job);
+    } else {
+      await this.store.updateJob(job, "completed");
+    }
+    if (job.flowProjectUrl) {
+      await page.goto(job.flowProjectUrl, { waitUntil: "domcontentloaded" }).catch(() => undefined);
+      await this.waitForPrompt(page, 20_000);
+    }
+    await this.recordCreditsSpent(page, job);
+    return job;
+  }
+
+  private async openExtendEditor(page: Page, job: FlowJob): Promise<void> {
+    const editorUrl = job.flowProjectUrl && job.flowMediaId ? clipEditorUrl(job.flowProjectUrl, job.flowMediaId) : undefined;
+    if (!editorUrl) throw new FlowError("job_asset_identity_missing", `Extend job ${job.id} has no clip editor address recorded.`);
+    if (mediaIdFromEditorUrl(page.url()) !== job.flowMediaId) {
+      await page.goto(editorUrl, { waitUntil: "domcontentloaded" });
+    }
+  }
+
+  private async waitForExtendStep(page: Page, job: FlowJob, timeoutSeconds: number): Promise<string | undefined> {
+    if (!job.extendHistoryBaseline) {
+      throw new FlowError("job_asset_identity_missing", `Extend job ${job.id} has no History baseline recorded.`);
+    }
+    await this.openExtendEditor(page, job);
+    const deadline = Date.now() + timeoutSeconds * 1_000;
+    let reloadedAt = Date.now();
+    do {
+      const step = newHistoryStep(await this.historySteps(page), job.extendHistoryBaseline);
+      if (step?.failed) {
+        throw new FlowError("generation_failed", `Flow reported that the extend failed: "${step.text}"`, [
+          "Report Flow's message to the user; change the prompt if Flow rejected it.",
+        ]);
+      }
+      if (step?.token && !step.pending) return step.token;
+      // The panel does not always refresh a finished step on its own.
+      if (Date.now() - reloadedAt > 30_000) {
+        await page.reload({ waitUntil: "domcontentloaded" }).catch(() => undefined);
+        reloadedAt = Date.now();
+      }
+      await page.waitForTimeout(3_000);
+    } while (Date.now() < deadline);
+    return undefined;
+  }
+
+  /** Downloads the extended version from its History step (the gallery keeps showing the source). */
+  private async downloadExtendResult(page: Page, job: FlowJob): Promise<void> {
+    await this.openExtendEditor(page, job);
+    let steps = await this.historySteps(page);
+    for (let attempt = 0; attempt < 20 && !steps.some((step) => step.token === job.extendResultToken); attempt += 1) {
+      await page.waitForTimeout(500);
+      steps = await this.historySteps(page);
+    }
+    const index = steps.findIndex((step) => step.token === job.extendResultToken);
+    if (index < 0) {
+      throw new FlowError("generated_asset_not_found", `The clip's History no longer lists the version extend job ${job.id} produced.`);
+    }
+    // History thumbnails never mount a playable <video>: show the version, then use the editor's
+    // own "Download media" menu (Original size is free; Upscaled and GIF are other renders).
+    await page.locator(HISTORY_SELECTORS.step).nth(index).locator(HISTORY_SELECTORS.thumbnail).first().click();
+    await page.waitForTimeout(1_500);
+    const shown = await this.editorClipDuration(page);
+    if (shown !== undefined && job.sourceDurationSeconds !== undefined && !grewInPlace(job.sourceDurationSeconds, shown)) {
+      throw new FlowError("generated_asset_not_found", `The editor shows ${shown} s for the extended version, not longer than the ${job.sourceDurationSeconds} s source. Refusing to save it as the extended clip.`);
+    }
+    const menuButton = await firstVisible([
+      page.getByRole("button", { name: /^download media$/i }),
+      page.locator("button").filter({ has: page.locator(ICON, { hasText: /^download$/ }) }),
+    ]);
+    if (!menuButton) throw new FlowError("ui_changed", "The clip editor no longer shows its Download media button.");
+    await menuButton.click();
+    const choices = page.locator(".cdk-overlay-pane button, .cdk-overlay-pane [role='menuitem']");
+    await choices.first().waitFor({ state: "visible", timeout: 5_000 }).catch(() => undefined);
+    const labels = await choices.evaluateAll((elements) => elements.map((element) => (element.textContent ?? "").replace(/\s+/g, " ").trim()));
+    let position = labels.findIndex((label) => /original/i.test(label));
+    if (position < 0) position = labels.findIndex((label) => label && !/gif|upscal|1080|720p upscaled|4k/i.test(label));
+    if (position < 0) {
+      await page.keyboard.press("Escape").catch(() => undefined);
+      throw new FlowError("ui_changed", `The Download media menu offers no original-size choice (${labels.join("; ") || "empty"}).`);
+    }
+    const downloadEvent = page.waitForEvent("download", { timeout: 180_000 });
+    await choices.nth(position).click();
+    const download = await downloadEvent.catch(() => null);
+    if (!download) throw new FlowError("download_failed", "Flow did not start the download of the extended clip within 180 seconds.");
+    await mkdir(job.outputDirectory, { recursive: true });
+    const stem = safeFileStem(job.fileName || job.prompt.slice(0, 60));
+    const extension = path.extname(download.suggestedFilename()) || ".mp4";
+    const destination = path.join(job.outputDirectory, `${stem}-${job.id.slice(0, 8)}${extension}`);
+    await download.saveAs(destination);
+    const probe = await probeMedia(destination);
+    if (probe.durationSeconds !== undefined && job.sourceDurationSeconds !== undefined && !grewInPlace(job.sourceDurationSeconds, probe.durationSeconds)) {
+      throw new FlowError("generated_asset_not_found", `The downloaded file lasts ${probe.durationSeconds.toFixed(2)} s, not longer than the ${job.sourceDurationSeconds} s source: it is not the extended clip.`, [
+        `The file was kept at ${destination} for inspection.`,
+      ]);
+    }
+    const completed = await this.store.updateJob(job, "completed", { downloadedFiles: [destination], mediaProbe: [probe] });
+    await this.writeManifest(completed);
   }
 
   /** Every job operation that fails after touching the job must leave it in a terminal state. */
@@ -453,8 +969,11 @@ export class FlowAdapter {
     const screenshot = page ? await this.captureDiagnostic(page, `job-${job.id}`) : undefined;
     const message = error instanceof Error ? error.message : String(error);
     const status = error instanceof FlowError && ["login_required", "flow_access_unavailable"].includes(error.code) ? "needs_attention" : "failed";
+    const charge = error instanceof FlowError ? error : annotateCharge(error, { jobId: job.id });
     await this.store.updateJob(job, status, {
       error: message,
+      ...(charge.charged ? { charged: charge.charged } : {}),
+      ...(charge.nextAction ? { nextAction: charge.nextAction } : {}),
       ...(screenshot ? { diagnosticScreenshot: screenshot } : {}),
     });
   }
@@ -475,9 +994,11 @@ export class FlowAdapter {
         // Precondition and login errors leave the job untouched: the generation may still be
         // running on Flow, and polling again after reconnecting must be able to pick it up. A
         // refused option (e.g. an upscale the asset does not offer) leaves the asset untouched.
-        const recoverable = error instanceof FlowError && ["validation_error", "unsupported_option", "login_required", "flow_access_unavailable"].includes(error.code);
-        if (!recoverable) await this.recordJobError(job, page, error);
-        throw error;
+        const recoverable = error instanceof FlowError && ["validation_error", "unsupported_option", "credit_limit_exceeded", "login_required", "flow_access_unavailable"].includes(error.code);
+        // The job's own generation may already be billed; the code says what THIS call cost.
+        const annotated = annotateCharge(error, { jobId: job.id });
+        if (!recoverable) await this.recordJobError(job, page, annotated);
+        throw annotated;
       }
     });
   }
@@ -489,6 +1010,7 @@ export class FlowAdapter {
       if (TERMINAL_JOB_STATUSES.includes(job.status)) return job;
       const page = await this.readyPage(job.accountId, true, job.flowProjectUrl);
       setPage(page);
+      if (job.kind === "extend") return await this.settleExtend(page, job, timeoutSeconds);
       const interruptedFinalize = !job.upscaleSubmitted && ["upscaling", "downloading"].includes(job.status);
       if (job.generatedAssets?.length && (job.status === "ready" || interruptedFinalize)) {
         return await this.finalizeReadyJob(page, job, timeoutSeconds);
@@ -499,8 +1021,8 @@ export class FlowAdapter {
       if (!job.baselineMediaKeys) {
         throw new FlowError("job_asset_identity_missing", "This job predates exact asset tracking and cannot be refreshed safely. Generate it again with the current MCP version.");
       }
-      const generated = await this.waitForNewMedia(page, job.mediaType, job.baselineMediaKeys, job.outputs, timeoutSeconds, job.baselineFailureSignals);
-      if (generated && ["processing", "submitted"].includes(job.status)) {
+      const generated = await this.waitForGeneratedMedia(page, job, timeoutSeconds);
+      if (generated &&["processing", "submitted"].includes(job.status)) {
         await this.store.updateJob(job, "ready", { generatedAssets: identitiesFor(await this.withVideoIds(page, job.mediaType, generated)) });
         return await this.finalizeReadyJob(page, job, timeoutSeconds);
       }
@@ -511,6 +1033,9 @@ export class FlowAdapter {
   async upscaleJob(jobId: string, factor: Exclude<UpscaleFactor, "none">, timeoutSeconds: number): Promise<FlowJob> {
     return this.withLockedJob(jobId, async (job, setPage) => {
       if (job.mediaType !== "video") throw new FlowError("validation_error", "Only video jobs can be upscaled.");
+      if (job.kind === "extend") {
+        throw new FlowError("unsupported_option", "Upscaling an extended clip is not supported yet: the extended version lives in the clip's History, not in the gallery. Nothing was submitted.");
+      }
       if (!job.generatedAssets?.length || !["ready", "completed"].includes(job.status)) {
         throw new FlowError("validation_error", `Job ${job.id} is '${job.status}'; only a ready or completed video can be upscaled.`, [
           "Call flow_job_status with this job ID until it is ready or completed.",
@@ -541,7 +1066,8 @@ export class FlowAdapter {
       const page = await this.readyPage(job.accountId, true, job.flowProjectUrl);
       setPage(page);
       await this.store.updateJob(job, "downloading");
-      await this.downloadTracked(page, job);
+      if (job.kind === "extend") await this.downloadExtendResult(page, job);
+      else await this.downloadTracked(page, job);
       return job;
     });
   }
@@ -981,6 +1507,17 @@ export class FlowAdapter {
    * project's media, characters and uploads. A local file is added with Upload media; an existing
    * asset is found with the picker's search. Either is then confirmed with "Add to prompt".
    */
+  /** Index of the picker option whose label is exactly `fileName` (labels may add text after it), or -1. */
+  private async findOptionIndex(options: Locator, fileName: string): Promise<number> {
+    const labels = await options.evaluateAll((elements) => elements.map((element) =>
+      ((element as HTMLElement).innerText || element.textContent || "").replace(/\s+/g, " ").trim()));
+    const wanted = fileName.trim().toLowerCase();
+    return labels.findIndex((label) => {
+      const lower = label.toLowerCase();
+      return lower === wanted || lower.startsWith(`${wanted} `);
+    });
+  }
+
   private async pickAsset(page: Page, opener: Locator, source: { file: string } | { name: string }, purpose: string): Promise<void> {
     await this.dismissOverlays(page);
     if (!(await opener.isVisible().catch(() => false))) {
@@ -1001,20 +1538,37 @@ export class FlowAdapter {
         await this.dismissOverlays(page);
         throw new FlowError("ui_changed", "Flow's asset picker did not offer Upload media. Nothing was submitted.");
       }
-      // Uploaded assets are listed by file name, newest first.
-      const stem = path.basename(source.file, path.extname(source.file)).slice(0, 12);
-      const matching = pane.getByRole("option").filter({ hasText: stem });
-      const matchesBefore = await matching.count();
-      const chooser = page.waitForEvent("filechooser", { timeout: 10_000 });
-      await upload.click();
-      await (await chooser).setFiles(source.file);
-      const deadline = Date.now() + 90_000;
-      while (Date.now() < deadline && await matching.count() <= matchesBefore) await page.waitForTimeout(500);
-      if (await matching.count() <= matchesBefore) {
-        await this.dismissOverlays(page);
-        throw new FlowError("ui_changed", `Flow did not list the uploaded '${path.basename(source.file)}' in its asset picker. Nothing was submitted.`);
+      const fileName = path.basename(source.file);
+      const search = pane.getByRole("textbox", { name: /search/i }).or(pane.locator('input[aria-label*="Search" i]')).first();
+      const hasSearch = await search.isVisible().catch(() => false);
+      const options = pane.getByRole("option");
+      // Reuse an asset with this exact file name when the project already has it. Uploading the same file
+      // again adds a duplicate, and with many same-named assets the picker stopped showing the new one.
+      if (hasSearch) {
+        await search.fill(fileName);
+        await page.waitForTimeout(1_200);
       }
-      option = matching.first();
+      let index = await this.findOptionIndex(options, fileName);
+      if (index < 0) {
+        if (hasSearch) {
+          await search.fill("");
+          await page.waitForTimeout(800);
+        }
+        const chooser = page.waitForEvent("filechooser", { timeout: 10_000 });
+        await upload.click();
+        await (await chooser).setFiles(source.file);
+        const deadline = Date.now() + 90_000;
+        while (Date.now() < deadline) {
+          index = await this.findOptionIndex(options, fileName);
+          if (index >= 0) break;
+          await page.waitForTimeout(500);
+        }
+        if (index < 0) {
+          await this.dismissOverlays(page);
+          throw new FlowError("ui_changed", `Flow did not list the uploaded '${fileName}' in its asset picker. Nothing was submitted.`);
+        }
+      }
+      option = options.nth(index);
       // The upload is listed immediately but only becomes selectable once its thumbnail loads.
       const readyBy = Date.now() + 120_000;
       while (Date.now() < readyBy) {
@@ -1235,9 +1789,11 @@ export class FlowAdapter {
       page.getByRole("button", { name: /^(?:crear|generar)$/i }).last(),
       page.getByText(/^generate(?: image| video)?$/i),
     ]);
-    if (!button) throw new FlowError("ui_changed", "Could not find Flow's Generate control.");
+    if (!button) throw new FlowError("ui_changed", "Could not find Flow's Generate control. Nothing was submitted.", [], { charged: "no" });
     if (!(await button.isEnabled().catch(() => true))) {
-      throw new FlowError("generation_failed", "Flow's Generate control is disabled after configuring the request.");
+      throw new FlowError("generation_failed", "Flow's Generate control is disabled after configuring the request. Nothing was submitted.", [
+        "Flow may be out of credits for this request, or an input is missing; check flow_health and the request.",
+      ], { charged: "no", nextAction: "report" });
     }
     await button.click();
     await page.waitForTimeout(500);
@@ -1347,11 +1903,25 @@ export class FlowAdapter {
       // A tile only shows its poster/image once Flow has finished the asset; pending tiles
       // render a progress placeholder without media.
       // A tile still rendering shows a blurred placeholder image plus its progress ("1%").
-      const pending = /\b\d{1,3}\s*%/.test(tile.textContent ?? "");
+      const text = tile.textContent ?? "";
+      const pending = /\b\d{1,3}\s*%/.test(text);
+      const failed = !video && !(image && image.naturalWidth >= 128) && /failed|falh|went wrong|try again/i.test(text);
       const ready = !pending && (video && video.readyState >= 1
         ? Number.isFinite(video.duration) && video.duration > 0
         : Boolean(image && image.complete && image.naturalWidth >= 128));
-      return { index, keys: [...new Set(keys)], ready, ...(sourceUrl ? { sourceUrl } : {}) };
+      // Position decides which tiles are new: Flow inserts generations at the top, while the
+      // virtualized grid mounts older tiles below the ones already rendered.
+      const rect = tile.getBoundingClientRect();
+      const placed = rect.width > 0 || rect.height > 0;
+      return {
+        index,
+        keys: [...new Set(keys)],
+        ready,
+        pending,
+        failed,
+        ...(placed ? { top: rect.top, left: rect.left } : {}),
+        ...(sourceUrl ? { sourceUrl } : {}),
+      };
     }));
   }
 
@@ -1419,6 +1989,84 @@ export class FlowAdapter {
       await page.waitForTimeout(2_000);
     }
     return null;
+  }
+
+  /**
+   * Waits for the tiles THIS job produced: new since its baseline, above every baseline tile still
+   * on screen, not claimed by another job, finished rendering, and (for overlapping jobs) below
+   * the tiles of jobs submitted later. Old items the virtualized gallery mounts while scrolling
+   * never qualify, so a fast "new" tile is not mistaken for the result.
+   */
+  private async waitForGeneratedMedia(page: Page, job: FlowJob, timeoutSeconds: number): Promise<MediaSnapshot[] | null> {
+    if (!job.baselineMediaKeys) {
+      throw new FlowError("job_asset_identity_missing", "This job has no gallery baseline, so its generated asset cannot be told apart from older items. Generate it again.");
+    }
+    const deadline = Date.now() + timeoutSeconds * 1_000;
+    const failureFloor = job.baselineFailureSignals ?? await this.failureSignals(page);
+    await this.scrollGalleryToTop(page);
+    let last: GeneratedSelection | undefined;
+    while (Date.now() < deadline) {
+      await this.throwIfGenerationFailed(page, failureFloor);
+      const context = await this.selectionContext(job);
+      if (job.mediaType === "video") {
+        await this.mediaLocator(page, "video").evaluateAll((elements) => {
+          for (const element of elements) {
+            const video = element instanceof HTMLVideoElement ? element : element.querySelector("video");
+            if (video && video.readyState < 1 && (video.networkState === 0 || video.networkState === 3)) {
+              video.preload = "metadata";
+              video.load();
+            }
+          }
+        }).catch(() => undefined);
+      }
+      const snapshots = await this.mediaSnapshots(page, job.mediaType);
+      // A video tile's poster image can finish before Flow marks the clip playable.
+      if (job.mediaType === "video") {
+        const baseline = new Set(job.baselineMediaKeys);
+        for (const snapshot of snapshots) {
+          if (snapshot.ready || snapshot.pending || !snapshot.sourceUrl || snapshot.keys.some((key) => baseline.has(key))) continue;
+          if (await this.isMediaSourceReady(page, snapshot, "video")) snapshot.ready = true;
+        }
+      }
+      last = selectGeneratedMedia(snapshots, {
+        baselineKeys: job.baselineMediaKeys,
+        expectedCount: job.outputs,
+        claimedKeys: context.claimedKeys,
+        newerUnresolvedOutputs: context.newerUnresolvedOutputs,
+        networkMediaIds: this.generationWatches.get(job.id)?.ids ?? [],
+      });
+      if (last.kind === "ready") {
+        this.generationWatches.delete(job.id);
+        return last.assets;
+      }
+      if (last.reason === "baseline_not_visible") await this.scrollGalleryToTop(page);
+      await page.waitForTimeout(2_000);
+    }
+    return null;
+  }
+
+  private async throwIfGenerationFailed(page: Page, failureFloor: number): Promise<void> {
+    if (await this.failureSignals(page) <= failureFloor) return;
+    const reason = await this.failedTileMessage(page);
+    throw new FlowError(
+      "generation_failed",
+      `Flow reported that the generation failed${reason ? `: "${reason}"` : " or requires attention."}`,
+      /demand|try again later|refund/i.test(reason)
+        ? ["This is a temporary Flow capacity problem; Flow refunds the credits. Wait a few minutes and submit the request again."]
+        : ["Report Flow's message to the user; change the prompt or settings if Flow rejected them."],
+    );
+  }
+
+  /** New generations appear at the top of the gallery; bring it back there if it scrolled away. */
+  private async scrollGalleryToTop(page: Page): Promise<void> {
+    await page.evaluate(() => {
+      window.scrollTo(0, 0);
+      let element: Element | null = document.querySelector("flow-grid-tile-container");
+      while (element) {
+        if (element.scrollTop > 0) element.scrollTop = 0;
+        element = element.parentElement;
+      }
+    }).catch(() => undefined);
   }
 
   /** The text Flow shows on the newest failed tile, e.g. "Flow is experiencing high demand…". */
@@ -1794,6 +2442,32 @@ export class FlowAdapter {
         if (!contentType.startsWith(`${job.mediaType}/`)) {
           throw new FlowError("download_failed", `Flow returned ${contentType || "an unknown content type"} for the tracked asset.`);
         }
+        if (job.mediaType === "image") {
+          // A gallery thumbnail URL ("…/asb/<token>=s512-rw") also exists for the full image.
+          let mismatch = generatedImageMismatch(imageDimensions(body), job.aspectRatio);
+          const full = mismatch ? fullSizeAssetUrl(sourceUrl) : undefined;
+          if (mismatch && full) {
+            const retry = await page.context().request.get(full, { timeout: 120_000 }).catch(() => undefined);
+            const retryType = retry?.headers()["content-type"]?.toLowerCase() ?? "";
+            if (retry?.ok() && retryType.startsWith("image/")) {
+              const retryBody = await retry.body();
+              const retryMismatch = generatedImageMismatch(imageDimensions(retryBody), job.aspectRatio);
+              if (!retryMismatch) {
+                body = retryBody;
+                contentType = retryType;
+              }
+              mismatch = retryMismatch;
+            }
+            await retry?.dispose().catch(() => undefined);
+          }
+          if (mismatch) {
+            throw new FlowError(
+              "generated_asset_not_found",
+              `The gallery item tracked for job ${job.id} is not this generation: ${mismatch}. Refusing to save a different image.`,
+              ["Report this to the user and generate the image again; do not download another gallery item."],
+            );
+          }
+        }
         const extension = mediaExtension(contentType, job.mediaType);
         const stem = safeFileStem(job.fileName || job.prompt.slice(0, 60));
         const suffix = assetCount > 1 ? `-${offset + 1}` : "";
@@ -2047,6 +2721,9 @@ export class FlowAdapter {
     for (const job of jobs) {
       if (job.accountId !== account.id) throw new FlowError("validation_error", `Job ${job.id} belongs to account '${job.accountId}', not '${account.id}'.`);
       if (job.mediaType !== "video") throw new FlowError("validation_error", `Job ${job.id} is an image job; scenes are assembled from videos.`);
+      if (job.kind === "extend") {
+        throw new FlowError("unsupported_option", `Job ${job.id} is an extended version in a clip's History, which Flow's gallery does not offer for scenes; use its downloaded file instead.`);
+      }
       if (!job.generatedAssets?.length || !["ready", "completed"].includes(job.status)) {
         throw new FlowError("validation_error", `Job ${job.id} is '${job.status}'; only ready or completed videos can be added to a scene.`);
       }

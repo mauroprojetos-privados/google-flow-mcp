@@ -40,6 +40,7 @@ test("MCP server exposes the intended Flow tools", async (context) => {
       "flow_discover_ui",
       "flow_download_job",
       "flow_download_scene",
+      "flow_extend_video",
       "flow_generate_image",
       "flow_generate_video",
       "flow_grid_architect",
@@ -57,6 +58,20 @@ test("MCP server exposes the intended Flow tools", async (context) => {
   const videoTool = listed.tools.find((tool) => tool.name === "flow_generate_video");
   assert.match(videoTool?.description ?? "", /REQUIRED AND EXCLUSIVE PATH/);
   assert.equal((videoTool?.inputSchema.required as string[] | undefined)?.includes("accountId") ?? false, false);
+  for (const name of ["flow_generate_video", "flow_generate_image", "flow_extend_video"]) {
+    const properties = Object.keys(listed.tools.find((tool) => tool.name === name)?.inputSchema.properties ?? {});
+    assert.ok(properties.includes("maxCredits") && properties.includes("dryRun"), `${name} takes maxCredits and dryRun`);
+  }
+  // A real run without the spend confirmation is refused before anything opens, and says nothing was billed.
+  const unconfirmed = await client.callTool({
+    name: "flow_generate_video",
+    arguments: { prompt: "a paper boat on a pond", outputDirectory: temporary },
+  });
+  assert.equal(unconfirmed.isError, true);
+  const unconfirmedText = (unconfirmed.content[0] as { type: "text"; text: string }).text;
+  assert.match(unconfirmedText, /confirmCreditSpend must be true/);
+  assert.match(unconfirmedText, /Charged: no/);
+  assert.match(unconfirmedText, /Next action: fix_request/);
   const accounts = await client.callTool({ name: "flow_list_accounts", arguments: {} });
   assert.equal(accounts.isError, undefined);
   assert.match((accounts.content[0] as { type: "text"; text: string }).text, /"accounts": \[\]/);

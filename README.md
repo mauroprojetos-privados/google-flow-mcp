@@ -344,13 +344,20 @@ The MCP never invents `4x`, silently downgrades a request, or substitutes an unr
 | `flow_begin_account_connection` | Return exact extension instructions immediately, then stop | No |
 | `flow_complete_account_connection` | Consume the user-sent session and verify Flow access | No |
 | `flow_inspect_account` | Return the live normalized capability map | No |
-| `flow_generate_video` | Generate, optionally upscale, and download video | Yes |
-| `flow_generate_image` | Generate/edit and download an image | Potentially |
+| `flow_generate_video` | Generate, optionally upscale, and download video | Yes (`dryRun`: no) |
+| `flow_generate_image` | Generate/edit and download an image | Potentially (`dryRun`: no) |
+| `flow_extend_video` | Continue a finished clip with Flow's Extend, one segment per call | Yes (`dryRun`: no) |
 | `flow_job_status` | Poll a persistent job | No |
 | `flow_upscale_video` | Request an exact live upscale option | Potentially |
 | `flow_download_job` | Download an already-created asset | No new generation |
 
 Every tool includes MCP-visible parameter descriptions so the agent knows how to use the live IDs returned by `flow_inspect_account`.
+
+### Cost controls (v0.4.0)
+
+- `dryRun: true` applies the request's settings in Flow and returns the quoted cost (`creditEstimate`, `estimatedCredits`) and the balance (`creditsAvailable`) without submitting.
+- `maxCredits` refuses a paid call before the Generate click when Flow's quote is higher or missing (`credit_limit_exceeded`, nothing spent).
+- Every error reports `Charged: yes|no|maybe` and a `Next action`, so an agent never resubmits a call that was already billed.
 
 ### If an agent opens or scrolls the public Flow website
 
